@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 """Unit test for tools/parse_hii_xdci.py using a synthetic UEFI HII package list."""
 
 from __future__ import annotations

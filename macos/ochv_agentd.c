@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause */
+
 /*
  * ochv-agentd: Zero-kext macOS daemon for OC-HV Ring -1 watchdog & USB-NCM/Wi-Fi lease control.
  * Build: clang -O2 -Wall -Wextra -Werror macos/ochv_agentd.c -o build/ochv-agentd

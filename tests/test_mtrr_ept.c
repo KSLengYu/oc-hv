@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause */
+
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

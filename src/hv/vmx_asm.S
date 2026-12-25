@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause */
+
 /* OC-HV x86_64 VMX assembly wrappers (Microsoft x64 ABI, COFF no underscore). */
 .text
 

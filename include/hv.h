@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause */
+
 #ifndef OCHV_HV_H
 #define OCHV_HV_H
 

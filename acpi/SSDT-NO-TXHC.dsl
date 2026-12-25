@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 KSLengYu
+ * SPDX-License-Identifier: BSD-2-Clause */
+
 /*
  * SSDT-NO-TXHC.dsl
  * Hide _SB.PC00.TXHC (00:0D.0, 8086:7ec0) ONLY under macOS (_OSI("Darwin"))

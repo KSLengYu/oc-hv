@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""MacBook Pro M1 Pro host CLI for OC-HV over USB 3.0 xHCI DbC.
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
+"""Host CLI for OC-HV over USB-NCM/Wi-Fi HTTP and USB 3.x xHCI DbC.
 
 Matches binary framing defined in include/protocol.h.
 Requires: brew install libusb && pip3 install pyusb

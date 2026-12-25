@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 KSLengYu
+# SPDX-License-Identifier: BSD-2-Clause
 """Pure-Python UEFI HII Database parser for locating xDCI / USB Device IFR offsets.
 
 Reads a dump directory produced by OcHvProbe.efi [E] (`hii.bin`, `vars.txt`,
