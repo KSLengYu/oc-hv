@@ -142,7 +142,10 @@ static bool load_token_file(const char *path, char *buf, size_t cap) {
     FILE *fp = fopen(path, "r");
     if (!fp) return false;
     size_t n = fread(buf, 1, cap - 1, fp);
+    int extra = fgetc(fp);
+    bool io_err = (ferror(fp) != 0);
     fclose(fp);
+    if (io_err || extra != EOF) return false;
     buf[n] = '\0';
     while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
         buf[--n] = '\0';
@@ -215,9 +218,12 @@ static bool query_get_param(const char *query, const char *key, char *val, size_
     while (*p) {
         const char *amp = strchr(p, '&');
         size_t slen = amp ? (size_t)(amp - p) : strlen(p);
-        if (slen > klen + 1U && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+        if (slen >= klen + 1U && strncmp(p, key, klen) == 0 && p[klen] == '=') {
             size_t vlen = slen - klen - 1U;
-            if (vlen >= vcap) return false;
+            if (vlen >= vcap) {
+                val[0] = '\0';
+                return true;
+            }
             memcpy(val, p + klen + 1U, vlen);
             val[vlen] = '\0';
             return true;
