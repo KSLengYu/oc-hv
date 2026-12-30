@@ -537,7 +537,7 @@ static void scan_xdci_and_vars(void) {
                 break;
             }
         }
-        if (cap_off != 0 && x->bar0 != 0) {
+        if (cap_off != 0 && cap_off <= 0xFF90U && x->bar0 != 0) {
             uint32_t cfg0 = *(volatile uint32_t *)(uintptr_t)(x->bar0 + cap_off + 0x68U);
             uint32_t cfg1 = *(volatile uint32_t *)(uintptr_t)(x->bar0 + cap_off + 0x6CU);
             con_printf("DRD %02x:%02x.%x cap=0x%x CFG0(0x%x)=0x%08x [ID_EN=%u ID=%u VBUS=%u] CFG1=0x%08x [HOST=%u]\n",
@@ -681,6 +681,11 @@ static EFI_STATUS write_file_chunked(EFI_FILE_PROTOCOL *dir, const char *filenam
     CHAR16 wname[128];
     ascii_to_char16(filename, wname, sizeof(wname));
 
+    EFI_FILE_PROTOCOL *old = NULL;
+    if (dir->Open(dir, &old, wname, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && old) {
+        old->Delete(old); /* UEFI Delete() always closes handle */
+    }
+
     EFI_FILE_PROTOCOL *f = NULL;
     EFI_STATUS st = dir->Open(dir, &f, wname,
                               EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
@@ -700,7 +705,7 @@ static EFI_STATUS write_file_chunked(EFI_FILE_PROTOCOL *dir, const char *filenam
     }
     f->Flush(f);
     f->Close(f);
-    return (rem == 0) ? EFI_SUCCESS : st;
+    return (rem == 0) ? EFI_SUCCESS : (EFI_ERROR(st) ? st : EFI_DEVICE_ERROR);
 }
 
 static EFI_STATUS open_target_volume(EFI_FILE_PROTOCOL **root_out, EFI_FILE_PROTOCOL **dir_out) {
@@ -918,8 +923,13 @@ static void handle_dbc_frame(XHCI_DBC_STATE *dbc, const uint8_t *rx, uint32_t le
     if (len < sizeof(OCHV_MSG_HDR)) return;
     OCHV_MSG_HDR hdr;
     memcpy(&hdr, rx, sizeof(hdr));
-    if (hdr.magic != OCHV_MAGIC || hdr.version != OCHV_PROTO_VER) {
+    if (hdr.magic != OCHV_MAGIC) {
         OCHV_ACK_PAYLOAD err = { hdr.cmd, OCHV_ERR_BAD_MAGIC, 0 };
+        send_rsp(dbc, OCHV_RSP_ERR, hdr.seq, &err, sizeof(err));
+        return;
+    }
+    if (hdr.version != OCHV_PROTO_VER) {
+        OCHV_ACK_PAYLOAD err = { hdr.cmd, OCHV_ERR_BAD_VER, 0 };
         send_rsp(dbc, OCHV_RSP_ERR, hdr.seq, &err, sizeof(err));
         return;
     }

@@ -83,6 +83,12 @@ class DbcClient:
         self.ep_out, self.ep_in = self._claim_endpoints(self.dev)
         self._seq = 1
 
+    def close(self) -> None:
+        try:
+            self.usb_util.dispose_resources(self.dev)
+        except Exception:
+            pass
+
     def _find_device(self, vid: int, pid: int):
         dev = self.usb_core.find(idVendor=vid, idProduct=pid)
         if dev is not None:
@@ -305,6 +311,7 @@ def check_ssh(host: str, user: Optional[str], timeout_s: int) -> bool:
         f"ConnectTimeout={timeout_s}",
         "-o",
         "StrictHostKeyChecking=accept-new",
+        "--",
         target,
         "true",
     ]
@@ -384,68 +391,94 @@ def cmd_reboot(args: argparse.Namespace) -> int:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     fails = 0
-    while True:
-        ssh_ok = check_ssh(args.ssh_host, args.ssh_user, args.ssh_timeout)
-        vis_ok = check_visual_hook()
-        dbc_state = "unknown"
-        try:
-            client = DbcClient(args.vid, args.pid, args.timeout_ms)
-            pong = client.ping()
-            dbc_state = f"ok({pong['mode']}, {pong['rtt_ms']:.1f}ms)"
-        except Exception as exc:
-            dbc_state = f"err({exc})"
+    client: Optional[DbcClient] = None
+    try:
+        while True:
+            ssh_ok = check_ssh(args.ssh_host, args.ssh_user, args.ssh_timeout)
+            vis_ok = check_visual_hook()
+            dbc_state = "unknown"
+            try:
+                if client is None:
+                    client = DbcClient(args.vid, args.pid, args.timeout_ms)
+                pong = client.ping()
+                dbc_state = f"ok({pong['mode']}, {pong['rtt_ms']:.1f}ms)"
+            except Exception as exc:
+                dbc_state = f"err({exc})"
+                if client is not None:
+                    client.close()
+                    client = None
 
-        healthy = ssh_ok and vis_ok
-        if healthy:
-            fails = 0
-        else:
-            fails += 1
-
-        print(
-            f"[{time.strftime('%H:%M:%S')}] ssh={'OK' if ssh_ok else 'FAIL'} "
-            f"vis={'OK' if vis_ok else 'FAIL'} dbc={dbc_state} "
-            f"fails={fails}/{args.fail_threshold}"
-        )
-
-        if fails >= args.fail_threshold:
-            if args.dry_run:
-                print("[DRY-RUN] Threshold reached; would send DbC reboot.")
+            healthy = ssh_ok and vis_ok
+            if healthy:
                 fails = 0
             else:
-                print(f"Threshold reached; sending DbC {args.reboot_mode} reboot...")
-                client = DbcClient(args.vid, args.pid, args.timeout_ms)
-                client.reboot(args.reboot_mode)
-                print("Reboot command acknowledged. Waiting 30s cooldown...")
-                fails = 0
-                time.sleep(30)
-                continue
+                fails += 1
 
-        time.sleep(args.interval)
+            print(
+                f"[{time.strftime('%H:%M:%S')}] ssh={'OK' if ssh_ok else 'FAIL'} "
+                f"vis={'OK' if vis_ok else 'FAIL'} dbc={dbc_state} "
+                f"fails={fails}/{args.fail_threshold}"
+            )
+
+            if fails >= args.fail_threshold:
+                if args.dry_run:
+                    print("[DRY-RUN] Threshold reached; would send DbC reboot.")
+                    fails = 0
+                else:
+                    print(f"Threshold reached; sending DbC {args.reboot_mode} reboot...")
+                    if client is None:
+                        client = DbcClient(args.vid, args.pid, args.timeout_ms)
+                    client.reboot(args.reboot_mode)
+                    print("Reboot command acknowledged. Waiting 30s cooldown...")
+                    fails = 0
+                    time.sleep(30)
+                    continue
+
+            time.sleep(args.interval)
+    finally:
+        if client is not None:
+            client.close()
 
 
-def http_req(host: str, port: int, method: str, path: str, timeout_s: float = 5.0) -> str:
-    url = f"http://{host}:{port}{path}"
-    req = urllib.request.Request(url, method=method)
+def _resolve_token(args: argparse.Namespace) -> Optional[str]:
+    token_file = getattr(args, "token_file", None)
+    if token_file:
+        with open(token_file, "r", encoding="utf-8") as fh:
+            tok = fh.read().strip()
+        if not tok:
+            raise ValueError(f"Empty token file: {token_file}")
+        return tok
+    env_tok = os.environ.get("OCHV_TOKEN")
+    return env_tok.strip() if env_tok and env_tok.strip() else None
+
+
+def http_req(host: str, port: int, method: str, path: str, timeout_s: float = 5.0,
+             token: Optional[str] = None) -> str:
+    host_part = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    url = f"http://{host_part}:{port}{path}"
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = urllib.request.Request(url, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return resp.read().decode("utf-8", errors="replace").strip()
 
 
 def cmd_net_status(args: argparse.Namespace) -> int:
-    print(http_req(args.host, args.port, "GET", "/status", args.http_timeout))
+    print(http_req(args.host, args.port, "GET", "/status", args.http_timeout, _resolve_token(args)))
     return 0
 
 
 def cmd_net_lease(args: argparse.Namespace) -> int:
-    print(http_req(args.host, args.port, "POST", f"/lease?sec={args.sec}", args.http_timeout))
+    print(http_req(args.host, args.port, "POST", f"/lease?sec={args.sec}", args.http_timeout, _resolve_token(args)))
     return 0
 
 
 def cmd_net_reboot(args: argparse.Namespace) -> int:
-    print(http_req(args.host, args.port, "POST", f"/force-reboot?mode={args.mode}", args.http_timeout))
+    print(http_req(args.host, args.port, "POST", f"/force-reboot?mode={args.mode}", args.http_timeout, _resolve_token(args)))
     return 0
 
 
 def cmd_net_watch(args: argparse.Namespace) -> int:
+    token = _resolve_token(args)
     fails = 0
     while True:
         ssh_ok = check_ssh(args.host, args.ssh_user, args.ssh_timeout)
@@ -455,7 +488,7 @@ def cmd_net_watch(args: argparse.Namespace) -> int:
         if healthy:
             fails = 0
             try:
-                http_req(args.host, args.port, "POST", f"/lease?sec={args.lease_sec}", args.http_timeout)
+                http_req(args.host, args.port, "POST", f"/lease?sec={args.lease_sec}", args.http_timeout, token)
                 lease_state = "renewed"
             except Exception as exc:
                 lease_state = f"err({exc})"
@@ -476,7 +509,7 @@ def cmd_net_watch(args: argparse.Namespace) -> int:
             else:
                 try:
                     resp = http_req(args.host, args.port, "POST",
-                                    f"/force-reboot?mode={args.reboot_mode}", args.http_timeout)
+                                    f"/force-reboot?mode={args.reboot_mode}", args.http_timeout, token)
                     print(f"Force-reboot response: {resp}")
                 except Exception:
                     print("Force-reboot HTTP unreachable; Ring -1 dead-man timer will reset target.")
@@ -496,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--vid", type=parse_int, default=OCHV_USB_VID, help="USB Vendor ID (default 0x1D6B)")
     p.add_argument("--pid", type=parse_int, default=OCHV_USB_PID, help="USB Product ID (default 0x0011)")
     p.add_argument("--timeout-ms", type=int, default=2000, help="USB transfer timeout in ms")
+
+    p.add_argument("--token-file", default=None, help="Path to bearer token file (or env OCHV_TOKEN)")
 
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -560,10 +595,29 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def validate_args(args: argparse.Namespace) -> None:
+    if hasattr(args, "port") and not (1 <= args.port <= 65535):
+        raise ValueError(f"--port must be in 1..65535, got {args.port}")
+    if hasattr(args, "fail_threshold") and args.fail_threshold < 1:
+        raise ValueError(f"--fail-threshold must be >= 1, got {args.fail_threshold}")
+    if hasattr(args, "interval") and args.interval <= 0:
+        raise ValueError(f"--interval must be > 0, got {args.interval}")
+    if hasattr(args, "sec") and not (5 <= args.sec <= 600):
+        raise ValueError(f"--sec must be in 5..600, got {args.sec}")
+    if hasattr(args, "lease_sec"):
+        if not (5 <= args.lease_sec <= 600):
+            raise ValueError(f"--lease-sec must be in 5..600, got {args.lease_sec}")
+        if hasattr(args, "interval") and args.lease_sec <= args.interval:
+            raise ValueError(
+                f"--lease-sec ({args.lease_sec}) must be > --interval ({args.interval})"
+            )
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     try:
+        validate_args(args)
         return args.func(args)
     except KeyboardInterrupt:
         return 130

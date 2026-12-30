@@ -23,9 +23,6 @@ extern void *memcpy(void *dst, const void *src, size_t n);
 #define OFF_OUT_BUFS    0x4000U
 #define OFF_IN_BUFS     0x8000U
 
-static uint8_t s_out_trb_buf[DBC_TR_RING_TRBS];
-static uint8_t s_in_trb_buf[DBC_TR_RING_TRBS];
-
 static uint8_t write_usb_str_desc(uint8_t *dst, const char *ascii) {
     uint8_t len = 0;
     while (ascii[len] && len < 28) {
@@ -50,7 +47,7 @@ static void queue_out_buf(XHCI_DBC_STATE *ctx, uint8_t buf_idx) {
     XHCI_TRB *trb = &ctx->out_ring[idx];
     uint64_t buf_pa = ctx->out_bufs_pa + (uint64_t)buf_idx * DBC_BUF_SIZE;
 
-    s_out_trb_buf[idx] = buf_idx;
+    ctx->out_trb_buf[idx] = buf_idx;
     trb->parameter = buf_pa;
     trb->status = DBC_BUF_SIZE;
     trb->control = (TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) |
@@ -82,8 +79,8 @@ static void reset_transfer_rings(XHCI_DBC_STATE *ctx) {
     ctx->in_next_buf = 0;
     ctx->out_next_buf = 0;
     memset(ctx->in_busy, 0, sizeof(ctx->in_busy));
-    memset(s_out_trb_buf, 0, sizeof(s_out_trb_buf));
-    memset(s_in_trb_buf, 0, sizeof(s_in_trb_buf));
+    memset(ctx->out_trb_buf, 0, sizeof(ctx->out_trb_buf));
+    memset(ctx->in_trb_buf, 0, sizeof(ctx->in_trb_buf));
 }
 
 static void prime_out_ring(XHCI_DBC_STATE *ctx) {
@@ -293,7 +290,7 @@ uint32_t xhci_dbc_poll(XHCI_DBC_STATE *ctx, uint8_t *rx_buf, uint32_t rx_cap, ui
         }
         uint32_t psc = ctx->regs->dcportsc;
         if (psc & DBC_PORTSC_W1C_MASK) {
-            ctx->regs->dcportsc = (psc & ~(DBC_PORTSC_W1C_MASK)) | (psc & DBC_PORTSC_W1C_MASK);
+            ctx->regs->dcportsc = psc & DBC_PORTSC_W1C_MASK;
         }
         if (running && !ctx->configured) {
             ctx->configured = 1;
@@ -322,7 +319,7 @@ uint32_t xhci_dbc_poll(XHCI_DBC_STATE *ctx, uint8_t *rx_buf, uint32_t rx_cap, ui
         if (trb_type == TRB_TYPE_PORT_STATUS_CHANGE) {
             uint32_t psc = ctx->regs->dcportsc;
             if (psc & DBC_PORTSC_W1C_MASK) {
-                ctx->regs->dcportsc = psc;
+                ctx->regs->dcportsc = psc & DBC_PORTSC_W1C_MASK;
             }
             events |= DBC_POLL_PORT_EVENT;
         } else if (trb_type == TRB_TYPE_TRANSFER_EVENT) {
@@ -332,31 +329,34 @@ uint32_t xhci_dbc_poll(XHCI_DBC_STATE *ctx, uint8_t *rx_buf, uint32_t rx_cap, ui
             uint64_t trb_pa = ev->parameter;
 
             if (ep_id == DBC_EP_ID_OUT && ctx->configured) {
-                uint32_t ring_idx = 0;
                 if (trb_pa >= ctx->out_ring_pa &&
-                    trb_pa < ctx->out_ring_pa + DBC_TR_USABLE_TRBS * sizeof(XHCI_TRB)) {
-                    ring_idx = (uint32_t)((trb_pa - ctx->out_ring_pa) / sizeof(XHCI_TRB));
-                }
-                uint8_t buf_idx = s_out_trb_buf[ring_idx];
-                if ((cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) &&
-                    !got_rx && rx_buf && rx_len_out) {
-                    uint32_t xfer_len = (residual <= DBC_BUF_SIZE) ? (DBC_BUF_SIZE - residual) : 0U;
-                    if (xfer_len > 0) {
-                        uint32_t copy_len = (xfer_len > rx_cap) ? rx_cap : xfer_len;
-                        memcpy(rx_buf, ctx->out_bufs + (uint64_t)buf_idx * DBC_BUF_SIZE, copy_len);
-                        *rx_len_out = copy_len;
-                        got_rx = true;
-                        events |= DBC_POLL_RX_DATA;
+                    trb_pa < ctx->out_ring_pa + DBC_TR_USABLE_TRBS * sizeof(XHCI_TRB) &&
+                    ((trb_pa - ctx->out_ring_pa) % sizeof(XHCI_TRB)) == 0) {
+                    uint32_t ring_idx = (uint32_t)((trb_pa - ctx->out_ring_pa) / sizeof(XHCI_TRB));
+                    uint8_t buf_idx = ctx->out_trb_buf[ring_idx];
+                    if (buf_idx < DBC_BUF_COUNT) {
+                        if ((cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PACKET) &&
+                            !got_rx && rx_buf && rx_len_out) {
+                            uint32_t xfer_len = (residual <= DBC_BUF_SIZE) ? (DBC_BUF_SIZE - residual) : 0U;
+                            if (xfer_len > 0) {
+                                uint32_t copy_len = (xfer_len > rx_cap) ? rx_cap : xfer_len;
+                                memcpy(rx_buf, ctx->out_bufs + (uint64_t)buf_idx * DBC_BUF_SIZE, copy_len);
+                                *rx_len_out = copy_len;
+                                got_rx = true;
+                                events |= DBC_POLL_RX_DATA;
+                            }
+                        }
+                        queue_out_buf(ctx, buf_idx);
+                        mfence();
+                        ctx->regs->dcdb = DBC_DB_TARGET_OUT;
                     }
                 }
-                queue_out_buf(ctx, buf_idx);
-                mfence();
-                ctx->regs->dcdb = DBC_DB_TARGET_OUT;
             } else if (ep_id == DBC_EP_ID_IN) {
                 if (trb_pa >= ctx->in_ring_pa &&
-                    trb_pa < ctx->in_ring_pa + DBC_TR_USABLE_TRBS * sizeof(XHCI_TRB)) {
+                    trb_pa < ctx->in_ring_pa + DBC_TR_USABLE_TRBS * sizeof(XHCI_TRB) &&
+                    ((trb_pa - ctx->in_ring_pa) % sizeof(XHCI_TRB)) == 0) {
                     uint32_t ring_idx = (uint32_t)((trb_pa - ctx->in_ring_pa) / sizeof(XHCI_TRB));
-                    uint8_t buf_idx = s_in_trb_buf[ring_idx];
+                    uint8_t buf_idx = ctx->in_trb_buf[ring_idx];
                     if (buf_idx < DBC_BUF_COUNT) {
                         ctx->in_busy[buf_idx] = 0;
                     }
@@ -412,7 +412,7 @@ int xhci_dbc_send(XHCI_DBC_STATE *ctx, const uint8_t *data, uint32_t len) {
 
     uint32_t idx = ctx->in_enq;
     XHCI_TRB *trb = &ctx->in_ring[idx];
-    s_in_trb_buf[idx] = (uint8_t)chosen;
+    ctx->in_trb_buf[idx] = (uint8_t)chosen;
     trb->parameter = buf_pa;
     trb->status = len;
     trb->control = (TRB_TYPE_NORMAL << XHCI_TRB_TYPE_SHIFT) |

@@ -12,8 +12,8 @@
 - 开启 `PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS`，Host 侧 `asm_host_nmi_stub` 记录并重注入 NMI，同时保存重注入 `VMCS_IDT_VECTORING_INFO`。
 - 对 `< 4TB` 范围内的可恢复 `EPT_MISCONFIG (49)` / `EPT_VIOLATION` 做有限次（`< 4`）自愈，三重错误在 `wdt_armed || !dbc_active` 时直接硬重启。
 - 引导隔离：仅对 macOS `boot.efi` 激活，跳过 Windows `bootmgfw.efi` 和按住 `Ctrl`/`ESC` 的绕过启动。
-- 使用 FAT32 U 盘触发文件（`EFI\OC\ochv.enabled`、`EFI\OC\ochv.once`、`EFI\OC\ochv.wdt`）控制开关和启动看门狗时长，绕开自定义 NVRAM GUID 兼容问题。
-- 不占用 `TXHC`，原生 USB-C 与 USB 2.0 **USB-NCM** 均可用；控制端通过 USB-NCM 或 Wi-Fi HTTP 访问 **ochv-agentd** 查状态、续租或触发 ACPI `0xB2 <- 0xFB` 硬重启。
+- 使用 FAT32 U 盘触发文件（`EFI\OC\ochv.enabled` 写入非零整数如 `1`、`EFI\OC\ochv.once`、`EFI\OC\ochv.wdt`）控制开关和启动看门狗时长；无触发文件时回退读取 `OCHV_NVRAM_GUID`（`OcHvEnable` 默认 `0`，`OcHvBootWdtSec` 默认 `0`）。
+- 不占用 `TXHC`，原生 USB-C 与 USB 2.0 **USB-NCM** 均可用；控制端通过 HTTP 访问 **ochv-agentd**（默认监听 `127.0.0.1:17480`，远程访问传 `--bind <ip>` 并配合 `OCHV_TOKEN` 或 `--token-file` Bearer 鉴权）查状态、续租或触发 ACPI `0xB2 <- 0xFB` 硬重启。`acpi/SSDT-NO-TXHC.dsl` 仅用于旧 USB 3.x DbC 模式，与 `TXHC` 原生 USB-NCM 互斥。
 
 ## 255HX 实测
 
@@ -24,7 +24,7 @@
 
 ## 产物
 
-- **build/OcHvProbe.efi**：只读硬件/VMX/PCI/ACPI/HII 探测工具（仅写 U 盘 `ochv_dump`）。
+- **build/OcHvProbe.efi**：硬件/VMX/PCI/ACPI/HII 探测工具（`[E]` 写 U 盘 `ochv_dump`；`[X]` 与 `[U]` 会调用 `SetVariable` 改写硬编码的 255HX Insyde `SaSetup`/`PchSetup`/`Setup` NVRAM 偏移来开关 xDCI，其他机型勿按）。
 - **build/OcHvTest.efi**：20 核 L0、看门狗和 Nested VT-x 自检工具。
 - **build/OcHv.efi**：OpenCore `LoadEarly=True` 运行时驱动。
 - **build/ochv-agentd**：macOS 用户态守护进程，通过 `VMCALL` 提供 `boot-ok`、`status` 和 `17480` 端口 HTTP 服务。
@@ -55,8 +55,8 @@ sudo install -m 644 macos/com.ochv.boot-ok.plist /Library/LaunchDaemons/com.ochv
 5. 需要运行时双机租约看门狗时手动启动：
 
 ```sh
-./build/ochv-agentd serve --wdt-sec 20 --lease-mode --lease-sec 25 --mode acpi
-python3 host/m1p_agent_cli.py net-watch --host <255hx-ip> --lease-sec 25 --dry-run
+./build/ochv-agentd serve --bind <usb-ncm-ip> --token-file /etc/ochv.token --wdt-sec 20 --lease-mode --lease-sec 25 --mode acpi
+python3 host/m1p_agent_cli.py --token-file /etc/ochv.token net-watch --host <255hx-ip> --lease-sec 25 --dry-run
 ```
 
 ## 安全启动

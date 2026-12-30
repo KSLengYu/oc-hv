@@ -253,6 +253,54 @@ static bool is_mtrr_msr(uint32_t msr) {
     return false;
 }
 
+static bool is_valid_mtrr_type(uint8_t t) {
+    return (t == EPT_MT_UC || t == EPT_MT_WC || t == EPT_MT_WT || t == EPT_MT_WP || t == EPT_MT_WB);
+}
+
+static bool is_valid_mtrr_write(const HV_GLOBAL *hv, uint32_t msr, uint64_t val) {
+    uint64_t phys_mask = (hv && hv->mtrr.phys_mask) ? hv->mtrr.phys_mask : hv_query_phys_addr_mask();
+    if (msr == MSR_IA32_MTRR_DEF_TYPE) {
+        if ((val & ~0xCFFULL) != 0ULL) return false;
+        return is_valid_mtrr_type((uint8_t)(val & 0xFFU));
+    }
+    if (msr >= MSR_IA32_MTRR_PHYSBASE0 && msr <= 0x21FU) {
+        if ((msr & 1U) == 0U) {
+            if ((val & 0xF00ULL) != 0ULL) return false;
+            if (((val & ~0xFFFULL) & ~phys_mask) != 0ULL) return false;
+            return is_valid_mtrr_type((uint8_t)(val & 0xFFU));
+        }
+        if ((val & 0x7FFULL) != 0ULL) return false;
+        if (((val & ~0xFFFULL) & ~phys_mask) != 0ULL) return false;
+        return true;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!is_valid_mtrr_type((uint8_t)((val >> (i * 8)) & 0xFFU))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline void wdt_lock_acquire(HV_GLOBAL *hv) {
+    while (__sync_lock_test_and_set(&hv->wdt_lock, 1U)) {
+        cpu_pause();
+    }
+}
+
+static inline void wdt_lock_release(HV_GLOBAL *hv) {
+    __sync_lock_release(&hv->wdt_lock);
+}
+
+static void hv_maybe_sync_local_ept(HV_VCPU *vcpu) {
+    HV_GLOBAL *hv = vcpu->hv;
+    uint64_t gen = __atomic_load_n(&hv->ept_gen, __ATOMIC_ACQUIRE);
+    if (vcpu->local_ept_gen != gen) {
+        INVEPT_DESC ed = { hv->eptp, 0 };
+        asm_invept(INVEPT_TYPE_SINGLE_CONTEXT, &ed);
+        vcpu->local_ept_gen = gen;
+    }
+}
+
 static void set_msr_bitmap_rw(uint8_t *bm, uint32_t msr) {
     uint32_t bit, byte_idx;
     uint8_t mask;
@@ -307,7 +355,7 @@ int hv_init_global(HV_GLOBAL *hv, void *pool_va, uint64_t pool_pa, uint32_t pool
 
     hv_capture_bsp_vmx_info(hv);
 
-    /* Allocate 4KB MSR bitmap: intercept only 0x3A and 0x480..0x492. */
+    /* Allocate 4KB MSR bitmap: intercept 0x3A, 0x480..0x492 (RW), and MTRR MSR writes. */
     hv->msr_bitmap_va = (uint8_t *)hv_alloc_pages(hv, 1, &hv->msr_bitmap_pa);
     if (!hv->msr_bitmap_va) return -1;
     set_msr_bitmap_rw(hv->msr_bitmap_va, MSR_IA32_FEATURE_CONTROL);
@@ -621,6 +669,7 @@ int hv_prepare_vmcs(HV_VCPU *vcpu, uint64_t guest_rsp, uint64_t guest_rip) {
     INVVPID_DESC vd = { 0, 0 };
     asm_invvpid(INVVPID_TYPE_ALL_CONTEXTS, &vd);
 
+    vcpu->local_ept_gen = __atomic_load_n(&hv->ept_gen, __ATOMIC_ACQUIRE);
     vcpu->subverted = 1;
     vcpu->dbc_owner = (vcpu->cpu_id == 0) ? 1U : 0U;
     return 0;
@@ -829,11 +878,22 @@ void hv_do_reset(const HV_GLOBAL *hv, uint8_t cmd) {
 }
 
 void hv_wdt_tick(HV_GLOBAL *hv) {
-    if (!hv || !hv->wdt_armed) return;
-    hv->wdt_remaining_ms -= (int32_t)hv->wdt_tick_ms;
-    if (hv->wdt_remaining_ms <= 0) {
-        hv->wdt_armed = 0;
-        hv_do_reset(hv, hv->wdt_reset_mode);
+    if (!hv) return;
+    bool expired = false;
+    uint8_t mode = OCHV_CMD_REBOOT_ACPI;
+    wdt_lock_acquire(hv);
+    if (hv->wdt_armed) {
+        hv->wdt_remaining_ms -= (int32_t)hv->wdt_tick_ms;
+        if (hv->wdt_remaining_ms <= 0) {
+            hv->wdt_armed = 0;
+            hv->wdt_remaining_ms = 0;
+            expired = true;
+            mode = hv->wdt_reset_mode;
+        }
+    }
+    wdt_lock_release(hv);
+    if (expired) {
+        hv_do_reset(hv, mode);
     }
 }
 
@@ -1114,6 +1174,10 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_DEVIRT) {
+                    if (guest_cpl() != 0U) {
+                        inject_hw_exception(INTR_INFO_VECTOR_GP, true, 0);
+                        return VMEXIT_RESUME;
+                    }
                     uint64_t len = vmcs_read(VMCS_VM_EXIT_INSTRUCTION_LEN);
                     vcpu->devirt.rip = vmcs_read(VMCS_GUEST_RIP) + len;
                     vcpu->devirt.rsp = vmcs_read(VMCS_GUEST_RSP);
@@ -1138,21 +1202,26 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                 } else if (cmd == OCHV_HC_REBOOT) {
                     hv_do_reset(hv, (uint8_t)regs->rdx);
                 } else if (cmd == OCHV_HC_PROTECT) {
+                    if (guest_cpl() != 0U) {
+                        inject_hw_exception(INTR_INFO_VECTOR_GP, true, 0);
+                        return VMEXIT_RESUME;
+                    }
                     /* Keep EfiReservedMemoryType readable in EPT01; only hide TXHC if DbC is active. */
                     if (hv->txhc_present && hv->txhc_bar0 && hv->dbc_active) {
-                        hv_ept_set_range(hv, hv->txhc_bar0, 0x10000ULL, 0);
-                        hv->txhc_hidden_in_ept = 1;
-                        INVEPT_DESC ed = { hv->eptp, 0 };
-                        asm_invept(INVEPT_TYPE_SINGLE_CONTEXT, &ed);
+                        if (hv_ept_set_range(hv, hv->txhc_bar0, 0x10000ULL, 0) == 0) {
+                            hv->txhc_hidden_in_ept = 1;
+                        }
                     }
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_WDT_ARM) {
-                    uint32_t ms = (uint32_t)regs->rdx;
+                    uint64_t raw_ms = regs->rdx;
                     uint8_t mode = (uint8_t)regs->rbx;
-                    if (ms < 1000U) ms = 1000U;
-                    if (ms > 600000U) ms = 600000U;
+                    if (raw_ms < 1000ULL) raw_ms = 1000ULL;
+                    if (raw_ms > 600000ULL) raw_ms = 600000ULL;
+                    uint32_t ms = (uint32_t)raw_ms;
+                    wdt_lock_acquire(hv);
                     hv->wdt_timeout_ms = ms;
                     hv->wdt_remaining_ms = (int32_t)ms;
                     if (mode == OCHV_CMD_REBOOT_WARM || mode == OCHV_CMD_REBOOT_COLD ||
@@ -1160,29 +1229,45 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                         hv->wdt_reset_mode = mode;
                     }
                     hv->wdt_armed = 1;
+                    wdt_lock_release(hv);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_WDT_PET) {
+                    int32_t rem = 0;
+                    wdt_lock_acquire(hv);
                     if (hv->wdt_armed) {
                         hv->wdt_remaining_ms = (int32_t)hv->wdt_timeout_ms;
                         hv->wdt_pet_count++;
                     }
+                    rem = hv->wdt_remaining_ms;
+                    wdt_lock_release(hv);
                     regs->rax = 0;
-                    regs->rbx = (uint64_t)(hv->wdt_remaining_ms > 0 ? hv->wdt_remaining_ms : 0);
+                    regs->rbx = (uint64_t)(rem > 0 ? rem : 0);
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_WDT_DISARM) {
+                    wdt_lock_acquire(hv);
                     hv->wdt_armed = 0;
                     hv->wdt_remaining_ms = 0;
                     hv->boot_diag_bar = 0;
+                    wdt_lock_release(hv);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_WDT_STATUS) {
-                    regs->rax = (uint64_t)hv->wdt_armed | ((uint64_t)hv->wdt_reset_mode << 8);
-                    regs->rbx = (uint64_t)(hv->wdt_remaining_ms > 0 ? hv->wdt_remaining_ms : 0);
-                    regs->rcx = (uint64_t)hv->wdt_pet_count;
+                    uint8_t armed, rmode;
+                    int32_t rem;
+                    uint32_t pets;
+                    wdt_lock_acquire(hv);
+                    armed = hv->wdt_armed;
+                    rmode = hv->wdt_reset_mode;
+                    rem = hv->wdt_remaining_ms;
+                    pets = hv->wdt_pet_count;
+                    wdt_lock_release(hv);
+                    regs->rax = (uint64_t)armed | ((uint64_t)rmode << 8);
+                    regs->rbx = (uint64_t)(rem > 0 ? rem : 0);
+                    regs->rcx = (uint64_t)pets;
                     regs->rdx = (uint64_t)vcpu->nested.nested_entries |
                                 ((uint64_t)vcpu->nested.nested_exits << 32);
                     advance_guest_rip();
@@ -1249,15 +1334,18 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                         return VMEXIT_RESUME;
                     }
                 }
+                if (!is_valid_mtrr_write(hv, msr, val)) {
+                    inject_hw_exception(INTR_INFO_VECTOR_GP, true, 0);
+                    return VMEXIT_RESUME;
+                }
                 wrmsr(msr, val);
                 if (msr == MSR_IA32_MTRR_DEF_TYPE) {
-                    if (val & (1ULL << 11)) {
-                        hv_sync_ept01_mtrrs(hv);
-                    }
+                    hv_sync_ept01_mtrrs(hv);
                 } else if (rdmsr(MSR_IA32_MTRR_DEF_TYPE) & (1ULL << 11)) {
                     if (msr >= MSR_IA32_MTRR_PHYSBASE0 && msr <= 0x21FU) {
-                        if ((msr & 1U) == 1U ||
-                            (rdmsr(MSR_IA32_MTRR_PHYSMASK0 + ((msr - MSR_IA32_MTRR_PHYSBASE0) & ~1U) + 1U) & (1ULL << 11))) {
+                        uint32_t mask_msr = MSR_IA32_MTRR_PHYSMASK0 +
+                                            ((msr - MSR_IA32_MTRR_PHYSBASE0) & ~1U);
+                        if ((msr & 1U) == 1U || (rdmsr(mask_msr) & (1ULL << 11))) {
                             hv_sync_ept01_mtrrs(hv);
                         }
                     } else {
@@ -1561,17 +1649,28 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
 }
 
 int hv_vmexit_handler(HV_VCPU *vcpu, GUEST_REGS *regs) {
-    uint32_t reason = (uint32_t)(vmcs_read(VMCS_VM_EXIT_REASON) & 0xFFFFU);
+    uint32_t raw_reason = (uint32_t)vmcs_read(VMCS_VM_EXIT_REASON);
+    uint32_t reason = raw_reason & 0xFFFFU;
     vcpu->total_exits++;
-    snapshot_vcpu(vcpu, reason);
+    snapshot_vcpu(vcpu, raw_reason);
 
     if (vcpu->nested.in_l2) {
-        return nested_handle_l2_exit(vcpu, regs, reason);
+        int rc = nested_handle_l2_exit(vcpu, regs, reason);
+        if (rc == VMEXIT_RESUME) {
+            if (!vcpu->nested.in_l2) {
+                hv_maybe_inject_pending_nmi(vcpu);
+            }
+            hv_maybe_sync_local_ept(vcpu);
+        }
+        return rc;
     }
 
     int rc = hv_vmexit_dispatch(vcpu, regs, reason);
     if (rc == VMEXIT_RESUME && !vcpu->nested.in_l2) {
         hv_maybe_inject_pending_nmi(vcpu);
+    }
+    if (rc == VMEXIT_RESUME) {
+        hv_maybe_sync_local_ept(vcpu);
     }
     return rc;
 }

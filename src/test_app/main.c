@@ -114,11 +114,17 @@ static void discover_pci_and_acpi(HV_GLOBAL *hv) {
             break;
         }
         ACPI_SDT_HEADER *xsdt = (ACPI_SDT_HEADER *)(uintptr_t)rsdp->XsdtAddress;
+        if (memcmp(xsdt->Signature, "XSDT", 4) != 0 || xsdt->Length < sizeof(ACPI_SDT_HEADER)) {
+            break;
+        }
         uint32_t entries = (xsdt->Length - (uint32_t)sizeof(ACPI_SDT_HEADER)) / 8U;
-        uint64_t *ptrs = (uint64_t *)((uint8_t *)xsdt + sizeof(ACPI_SDT_HEADER));
+        const uint8_t *ptrs = (const uint8_t *)xsdt + sizeof(ACPI_SDT_HEADER);
         for (uint32_t j = 0; j < entries; j++) {
-            ACPI_SDT_HEADER *hdr = (ACPI_SDT_HEADER *)(uintptr_t)ptrs[j];
-            if (hdr && memcmp(hdr->Signature, "FACP", 4) == 0 && hdr->Length >= 129U) {
+            uint64_t entry_pa = 0;
+            __builtin_memcpy(&entry_pa, ptrs + (size_t)j * 8U, sizeof(entry_pa));
+            if (!entry_pa) continue;
+            ACPI_SDT_HEADER *hdr = (ACPI_SDT_HEADER *)(uintptr_t)entry_pa;
+            if (memcmp(hdr->Signature, "FACP", 4) == 0 && hdr->Length >= 129U) {
                 ACPI_FADT *fadt = (ACPI_FADT *)hdr;
                 if (fadt->Flags & ACPI_FADT_RESET_REG_SUP) {
                     hv->acpi_reset_ok = 1;
@@ -401,8 +407,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     g_hv_pages = (sizeof(HV_GLOBAL) + 4095U) / 4096U;
-    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, g_hv_pages, &g_hv_pa)) ||
-        EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, g_pool_pages, &g_pool_pa))) {
+    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, g_hv_pages, &g_hv_pa))) {
+        con_puts("ERROR: AllocatePages failed.\n");
+        return EFI_DEVICE_ERROR;
+    }
+    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, g_pool_pages, &g_pool_pa))) {
+        g_bs->FreePages(g_hv_pa, g_hv_pages);
         con_puts("ERROR: AllocatePages failed.\n");
         return EFI_DEVICE_ERROR;
     }
@@ -477,8 +487,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                (unsigned)g_test_res[bsp_idx].ping_out[2],
                (unsigned)g_test_res[bsp_idx].ping_out[3]);
 
-    run_wdt_selftest();
-    run_nested_vtx_selftest();
+    if (g_test_res[bsp_idx].launch_rc == 0) {
+        run_wdt_selftest();
+        run_nested_vtx_selftest();
+    } else {
+        con_puts("\nSKIP WDT/Nested self-tests: BSP failed to subvert.\n");
+    }
 
     for (;;) {
         con_puts("\n=== Actions ===\n");
@@ -531,14 +545,31 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     /* Cleanly devirtualize APs first, then BSP */
+    bool all_devirt = true;
     for (UINTN i = 0; i < total_cpus; i++) {
         if (i == bsp_idx) continue;
-        if (g_mp && g_test_res[i].launch_rc == 0) {
+        if (g_test_res[i].launch_rc == 0) {
             BOOLEAN fin = 0;
-            g_mp->StartupThisAP(g_mp, ap_devirt, i, NULL, 1000000, &g_test_res[i], &fin);
+            EFI_STATUS ast = EFI_UNSUPPORTED;
+            if (g_mp) {
+                ast = g_mp->StartupThisAP(g_mp, ap_devirt, i, NULL, 1000000, &g_test_res[i], &fin);
+            }
+            if (EFI_ERROR(ast) || !fin || !g_test_res[i].devirt_done || g_hv->vcpus[i].subverted) {
+                all_devirt = false;
+                con_printf("WARNING: AP%u did not confirm VMXOFF (st=0x%lx fin=%u done=%d).\n",
+                           (unsigned)i, (unsigned long)ast, (unsigned)fin, g_test_res[i].devirt_done);
+            }
         }
     }
     ap_devirt(&g_test_res[bsp_idx]);
+    if (g_test_res[bsp_idx].launch_rc == 0 &&
+        (!g_test_res[bsp_idx].devirt_done || g_hv->vcpus[bsp_idx].subverted)) {
+        all_devirt = false;
+    }
+    if (!all_devirt) {
+        con_puts("WARNING: skipping page pool free because at least one core did not confirm VMXOFF.\n");
+        return EFI_DEVICE_ERROR;
+    }
     con_puts("All cores devirtualized (VMXOFF). Returning to OpenCore.\n");
 
 cleanup_mem:

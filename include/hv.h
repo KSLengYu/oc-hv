@@ -143,6 +143,7 @@ typedef struct _HV_VCPU {
     uint64_t        last_misconfig_gpa;
     uint32_t        ept_vio_streak;
     uint64_t        last_ept_vio_gpa;
+    uint64_t        local_ept_gen;
 
     HV_NESTED_STATE nested;
     DEVIRT_STATE    devirt;
@@ -225,6 +226,8 @@ struct _HV_GLOBAL {
     uint8_t        keep_ap_awake_pre_sipi;
     uint8_t        boot_diag_bar;
     volatile uint32_t ept_lock;
+    volatile uint64_t ept_gen;
+    volatile uint32_t wdt_lock;
     uint32_t       fault_cpu;
     uint32_t       fault_reason;
     uint32_t       fault_err;
@@ -246,6 +249,7 @@ struct _HV_GLOBAL {
 
 /* Bump page allocator (paging_ept.c) */
 void    *hv_alloc_pages(HV_GLOBAL *hv, uint32_t count, uint64_t *pa_out);
+uint64_t hv_query_phys_addr_mask(void);
 void     hv_read_mtrrs(HV_MTRR_STATE *mtrr);
 uint8_t  hv_mtrr_type_for_range(const HV_MTRR_STATE *mtrr, uint64_t base, uint64_t size);
 bool     hv_mtrr_range_needs_split(const HV_MTRR_STATE *mtrr, uint64_t base, uint64_t size);

@@ -75,25 +75,32 @@ static uint32_t adjust_ctl(uint32_t desired, uint64_t msr_val) {
     return (desired | allowed0) & allowed1;
 }
 
+static bool ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
+    if (alen == 0 || blen == 0) return false;
+    uint64_t a_last = (a0 <= UINT64_MAX - (alen - 1ULL)) ? (a0 + (alen - 1ULL)) : UINT64_MAX;
+    uint64_t b_last = (b0 <= UINT64_MAX - (blen - 1ULL)) ? (b0 + (blen - 1ULL)) : UINT64_MAX;
+    return (a0 <= b_last) && (b0 <= a_last);
+}
+
 static bool gpa_overlaps_l0_private(const HV_GLOBAL *hv, uint64_t gpa, uint64_t size) {
-    uint64_t end = gpa + size;
+    if (size == 0 || gpa > UINT64_MAX - size) {
+        return true;
+    }
     if (hv->arena_pa && hv->arena_bytes) {
-        uint64_t a0 = hv->arena_pa, a1 = hv->arena_pa + hv->arena_bytes;
-        if (gpa < a1 && end > a0) return true;
+        if (ranges_overlap(gpa, size, hv->arena_pa, hv->arena_bytes)) return true;
     }
     if (hv->pool_pa && hv->pool_total_pages) {
-        uint64_t p0 = hv->pool_pa, p1 = hv->pool_pa + (uint64_t)hv->pool_total_pages * PAGE_SIZE_4K;
-        if (gpa < p1 && end > p0) return true;
+        uint64_t plen = (uint64_t)hv->pool_total_pages * PAGE_SIZE_4K;
+        if (ranges_overlap(gpa, size, hv->pool_pa, plen)) return true;
     }
     if (hv->dbc_dma_pa) {
-        uint64_t d0 = hv->dbc_dma_pa, d1 = hv->dbc_dma_pa + DBC_DMA_MIN_BYTES;
-        if (gpa < d1 && end > d0) return true;
+        if (ranges_overlap(gpa, size, hv->dbc_dma_pa, DBC_DMA_MIN_BYTES)) return true;
     }
     return false;
 }
 
 static bool is_valid_pa_4k(uint64_t pa) {
-    return ((pa & 0xFFFULL) == 0) && (pa < HOST_IDMAP_LIMIT);
+    return (pa != 0) && ((pa & 0xFFFULL) == 0) && (pa < HOST_IDMAP_LIMIT);
 }
 
 static VMCS12_PAGE *get_active_vmcs12(HV_VCPU *vcpu) {
@@ -120,7 +127,9 @@ static bool gva_to_gpa(uint64_t cr3, uint64_t gva, uint64_t *gpa_out) {
     uint64_t pdpte = ((uint64_t *)(uintptr_t)pdpt_pa)[(gva >> 30) & 0x1FFULL];
     if (!(pdpte & PTE_P)) return false;
     if (pdpte & PTE_PS) {
-        *gpa_out = (pdpte & ADDR_MASK_1G) | (gva & (PAGE_SIZE_1G - 1ULL));
+        uint64_t gpa = (pdpte & ADDR_MASK_1G) | (gva & (PAGE_SIZE_1G - 1ULL));
+        if (gpa >= HOST_IDMAP_LIMIT) return false;
+        *gpa_out = gpa;
         return true;
     }
 
@@ -129,7 +138,9 @@ static bool gva_to_gpa(uint64_t cr3, uint64_t gva, uint64_t *gpa_out) {
     uint64_t pde = ((uint64_t *)(uintptr_t)pd_pa)[(gva >> 21) & 0x1FFULL];
     if (!(pde & PTE_P)) return false;
     if (pde & PTE_PS) {
-        *gpa_out = (pde & ADDR_MASK_2M) | (gva & (PAGE_SIZE_2M - 1ULL));
+        uint64_t gpa = (pde & ADDR_MASK_2M) | (gva & (PAGE_SIZE_2M - 1ULL));
+        if (gpa >= HOST_IDMAP_LIMIT) return false;
+        *gpa_out = gpa;
         return true;
     }
 
@@ -137,7 +148,9 @@ static bool gva_to_gpa(uint64_t cr3, uint64_t gva, uint64_t *gpa_out) {
     if (pt_pa == 0 || pt_pa >= HOST_IDMAP_LIMIT) return false;
     uint64_t pte = ((uint64_t *)(uintptr_t)pt_pa)[(gva >> 12) & 0x1FFULL];
     if (!(pte & PTE_P)) return false;
-    *gpa_out = (pte & ADDR_MASK_4K) | (gva & 0xFFFULL);
+    uint64_t gpa = (pte & ADDR_MASK_4K) | (gva & 0xFFFULL);
+    if (gpa >= HOST_IDMAP_LIMIT) return false;
+    *gpa_out = gpa;
     return true;
 }
 
@@ -151,6 +164,7 @@ static bool read_guest_va(const HV_GLOBAL *hv, uint64_t gva, void *dst, size_t l
         if (!gva_to_gpa(cr3, cur_va, &gpa)) return false;
         size_t chunk = (size_t)(PAGE_SIZE_4K - (gpa & 0xFFFULL));
         if (chunk > len - done) chunk = len - done;
+        if (gpa >= HOST_IDMAP_LIMIT || chunk > HOST_IDMAP_LIMIT - gpa) return false;
         if (gpa_overlaps_l0_private(hv, gpa, chunk)) return false;
         memcpy(out + done, (const void *)(uintptr_t)gpa, chunk);
         done += chunk;
@@ -168,6 +182,7 @@ static bool write_guest_va(const HV_GLOBAL *hv, uint64_t gva, const void *src, s
         if (!gva_to_gpa(cr3, cur_va, &gpa)) return false;
         size_t chunk = (size_t)(PAGE_SIZE_4K - (gpa & 0xFFFULL));
         if (chunk > len - done) chunk = len - done;
+        if (gpa >= HOST_IDMAP_LIMIT || chunk > HOST_IDMAP_LIMIT - gpa) return false;
         if (gpa_overlaps_l0_private(hv, gpa, chunk)) return false;
         memcpy((void *)(uintptr_t)gpa, in + done, chunk);
         done += chunk;
@@ -694,6 +709,10 @@ static bool nested_ept02_handle_violation(HV_VCPU *vcpu, VMCS12_PAGE *vmcs12) {
     if (gpa_overlaps_l0_private(vcpu->hv, gpa_l1 & ADDR_MASK_4K, PAGE_SIZE_4K)) {
         return false;
     }
+    if (vcpu->hv->txhc_hidden_in_ept && vcpu->hv->txhc_bar0 != 0 &&
+        ranges_overlap(gpa_l1 & ADDR_MASK_4K, PAGE_SIZE_4K, vcpu->hv->txhc_bar0, 0x10000ULL)) {
+        return false;
+    }
     if (!ept02_map_4k(vcpu, gpa_l2 & ADDR_MASK_4K, gpa_l1, perm12)) {
         ept02_reset(vcpu);
         if (!ept02_map_4k(vcpu, gpa_l2 & ADDR_MASK_4K, gpa_l1, perm12)) {
@@ -759,6 +778,8 @@ static int nested_enter_l2(HV_VCPU *vcpu, VMCS12_PAGE *vmcs12, bool is_resume) {
         }
         n->vmcs02_launched = 0;
         ept02_reset(vcpu);
+        INVVPID_DESC vd = { (uint64_t)(HV_MAX_CPUS + vcpu->cpu_id + 1U), 0 };
+        asm_invvpid(INVVPID_TYPE_SINGLE_CONTEXT, &vd);
         n->last_vmcs12_gpa = n->vmcs12_gpa;
         n->last_eptp12 = vmcs12->ept_pointer;
     }
@@ -784,8 +805,12 @@ static int nested_enter_l2(HV_VCPU *vcpu, VMCS12_PAGE *vmcs12, bool is_resume) {
     bool use_true = ((basic & VMX_BASIC_TRUE_CTLS) != 0);
 
     uint32_t pin02 = adjust_ctl(
-        vmcs12->pin_based_ctl | PIN_BASED_PREEMPTION_TIMER,
+        vmcs12->pin_based_ctl | PIN_BASED_PREEMPTION_TIMER |
+        PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS,
         rdmsr(use_true ? MSR_IA32_VMX_TRUE_PINBASED_CTLS : MSR_IA32_VMX_PINBASED_CTLS));
+    if (!(pin02 & PIN_BASED_NMI_EXITING)) {
+        pin02 &= ~PIN_BASED_VIRTUAL_NMIS;
+    }
     uint32_t proc02 = adjust_ctl(
         vmcs12->cpu_based_ctl | CPU_BASED_USE_MSR_BITMAPS | CPU_BASED_ACTIVATE_SECONDARY,
         rdmsr(use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS));
@@ -1082,6 +1107,8 @@ static int nested_reflect_exit_to_l1(HV_VCPU *vcpu, VMCS12_PAGE *vmcs12, uint32_
 
     vmcs_write(VMCS_GUEST_GDTR_BASE, vmcs12->host_gdtr_base);
     vmcs_write(VMCS_GUEST_IDTR_BASE, vmcs12->host_idtr_base);
+    vmcs_write(VMCS_GUEST_GDTR_LIMIT, 0xFFFFU);
+    vmcs_write(VMCS_GUEST_IDTR_LIMIT, 0xFFFFU);
     vmcs_write(VMCS_GUEST_SYSENTER_CS, vmcs12->host_sysenter_cs);
     vmcs_write(VMCS_GUEST_SYSENTER_ESP, vmcs12->host_sysenter_esp);
     vmcs_write(VMCS_GUEST_SYSENTER_EIP, vmcs12->host_sysenter_eip);
@@ -1133,6 +1160,23 @@ int nested_handle_l2_exit(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t exit_reason)
             return VMEXIT_RESUME;
         }
         return nested_reflect_exit_to_l1(vcpu, vmcs12, exit_reason);
+    }
+
+    if (exit_reason == EXIT_REASON_EXCEPTION_NMI &&
+        !(vmcs12->pin_based_ctl & PIN_BASED_NMI_EXITING)) {
+        uint32_t info = (uint32_t)vmcs_read(VMCS_VM_EXIT_INTR_INFO);
+        if ((info & INTR_INFO_VALID) && (((info >> 8) & 7U) == 2U)) {
+            vcpu->host_nmi_pending = 1;
+            vcpu->nmi_exits++;
+            return VMEXIT_RESUME;
+        }
+    }
+
+    if (exit_reason == EXIT_REASON_NMI_WINDOW &&
+        !(vmcs12->cpu_based_ctl & CPU_BASED_NMI_WINDOW_EXITING)) {
+        uint32_t proc_ctl = (uint32_t)vmcs_read(VMCS_CPU_BASED_VM_EXEC_CONTROL);
+        vmcs_write(VMCS_CPU_BASED_VM_EXEC_CONTROL, proc_ctl & ~CPU_BASED_NMI_WINDOW_EXITING);
+        return VMEXIT_RESUME;
     }
 
     if (exit_reason == EXIT_REASON_EPT_VIOLATION) {

@@ -12,8 +12,8 @@ UEFI x86_64 Ring -1 thin hypervisor (`EFI_RUNTIME_SERVICES_DRIVER`) for Intel VT
 - Intercepts and re-injects NMIs (`PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS` + `asm_host_nmi_stub`) and preserves `VMCS_IDT_VECTORING_INFO` instead of dropping NMIs in VMX root mode.
 - Repairs recoverable `EPT_MISCONFIG (49)` / `EPT_VIOLATION` faults (bounded streak < 4) and resets immediately on triple fault when `wdt_armed || !dbc_active`.
 - Runs only for macOS `boot.efi`; skips Windows `bootmgfw.efi` and `Ctrl`/`ESC` bypass.
-- Controls boot watchdog via FAT32 trigger files (`EFI\OC\ochv.enabled`, `EFI\OC\ochv.once`, `EFI\OC\ochv.wdt`) instead of custom NVRAM GUIDs.
-- Leaves `TXHC` untouched so native USB-C and USB 2.0 **USB-NCM** stay usable; remote host talks to **ochv-agentd** over USB-NCM or Wi-Fi HTTP to inspect status, manage leases, or trigger ACPI `0xB2 <- 0xFB` hard reset.
+- Controls boot watchdog via FAT32 trigger files (`EFI\OC\ochv.enabled` containing a non-zero integer such as `1`, `EFI\OC\ochv.once`, `EFI\OC\ochv.wdt`), falling back to `OCHV_NVRAM_GUID` (`OcHvEnable`, default `0`; `OcHvBootWdtSec`, default `0`) when no trigger file is present.
+- Leaves `TXHC` untouched so native USB-C and USB 2.0 **USB-NCM** stay usable; remote host talks to **ochv-agentd** over HTTP (`127.0.0.1:17480` by default, or `--bind <ip>` with optional `OCHV_TOKEN` / `--token-file` Bearer auth) to inspect status, manage leases, or trigger ACPI `0xB2 <- 0xFB` hard reset. `acpi/SSDT-NO-TXHC.dsl` is only for the legacy USB 3.x DbC mode and conflicts with native USB-NCM on `TXHC`.
 
 ## Verified on 255HX
 
@@ -24,7 +24,7 @@ UEFI x86_64 Ring -1 thin hypervisor (`EFI_RUNTIME_SERVICES_DRIVER`) for Intel VT
 
 ## Targets
 
-- **build/OcHvProbe.efi**: read-only CPU/VMX/PCI/ACPI/HII probe (writes only `ochv_dump` on USB).
+- **build/OcHvProbe.efi**: CPU/VMX/PCI/ACPI/HII probe (writes `ochv_dump` on USB via `[E]`; keys `[X]` and `[U]` call `SetVariable` on hardcoded 255HX Insyde `SaSetup`/`PchSetup`/`Setup` NVRAM offsets to toggle xDCI — do not press on other models).
 - **build/OcHvTest.efi**: 20-core L0, Watchdog, and Nested VT-x self-test app (`Q` runs `VMXOFF`).
 - **build/OcHv.efi**: OpenCore `LoadEarly=True` runtime services driver.
 - **build/ochv-agentd**: userspace macOS daemon issuing `VMCALL` (`boot-ok`, `status`, `serve` HTTP API on port `17480`).
@@ -55,8 +55,8 @@ sudo install -m 644 macos/com.ochv.boot-ok.plist /Library/LaunchDaemons/com.ochv
 5. Optional runtime dead-man switch over USB-NCM or Wi-Fi:
 
 ```sh
-./build/ochv-agentd serve --wdt-sec 20 --lease-mode --lease-sec 25 --mode acpi
-python3 host/m1p_agent_cli.py net-watch --host <255hx-ip> --lease-sec 25 --dry-run
+./build/ochv-agentd serve --bind <usb-ncm-ip> --token-file /etc/ochv.token --wdt-sec 20 --lease-mode --lease-sec 25 --mode acpi
+python3 host/m1p_agent_cli.py --token-file /etc/ochv.token net-watch --host <255hx-ip> --lease-sec 25 --dry-run
 ```
 
 ## Secure Boot

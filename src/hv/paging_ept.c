@@ -37,7 +37,7 @@ static inline void ept_lock_release(HV_GLOBAL *hv) {
     __sync_lock_release(&hv->ept_lock);
 }
 
-static uint64_t query_phys_addr_mask(void) {
+uint64_t hv_query_phys_addr_mask(void) {
     uint32_t ext_max = 0;
     cpuid_ex(0x80000000U, 0, &ext_max, NULL, NULL, NULL);
     uint32_t pbits = 36U;
@@ -72,7 +72,7 @@ void *hv_alloc_pages(HV_GLOBAL *hv, uint32_t count, uint64_t *pa_out) {
 
 void hv_read_mtrrs(HV_MTRR_STATE *mtrr) {
     memset(mtrr, 0, sizeof(*mtrr));
-    uint64_t phys_mask = query_phys_addr_mask();
+    uint64_t phys_mask = hv_query_phys_addr_mask();
     mtrr->phys_mask = phys_mask;
 
     uint64_t cap = rdmsr(MSR_IA32_MTRRCAP);
@@ -391,7 +391,8 @@ void hv_sync_ept01_mtrrs(HV_GLOBAL *hv) {
     hv_read_mtrrs(&fresh);
 
     ept_lock_acquire(hv);
-    if (memcmp(&fresh, &hv->mtrr, sizeof(fresh)) != 0) {
+    bool changed = (memcmp(&fresh, &hv->mtrr, sizeof(fresh)) != 0);
+    if (changed) {
         hv->mtrr = fresh;
         for (uint64_t pml4_i = 0; pml4_i < HV_IDMAP_PML4_COUNT; pml4_i++) {
             uint64_t pml4e = hv->ept_pml4_va[pml4_i];
@@ -440,11 +441,14 @@ void hv_sync_ept01_mtrrs(HV_GLOBAL *hv) {
                 }
             }
         }
+        (void)__sync_add_and_fetch(&hv->ept_gen, 1ULL);
     }
     ept_lock_release(hv);
 
-    INVEPT_DESC ed = { hv->eptp, 0 };
-    asm_invept(INVEPT_TYPE_SINGLE_CONTEXT, &ed);
+    if (changed) {
+        INVEPT_DESC ed = { hv->eptp, 0 };
+        asm_invept(INVEPT_TYPE_SINGLE_CONTEXT, &ed);
+    }
 }
 
 int hv_ept_repair_entry(HV_GLOBAL *hv, uint64_t gpa, bool force_uc) {
@@ -505,6 +509,7 @@ int hv_ept_repair_entry(HV_GLOBAL *hv, uint64_t gpa, bool force_uc) {
         }
     }
 
+    (void)__sync_add_and_fetch(&hv->ept_gen, 1ULL);
     ept_lock_release(hv);
 
     INVEPT_DESC ed = { hv->eptp, 0 };
@@ -516,8 +521,14 @@ int hv_ept_set_range(HV_GLOBAL *hv, uint64_t pa, uint64_t size, uint64_t rwx_mas
     if (!hv || !hv->ept_pml4_va || size == 0) {
         return -1;
     }
+    if (pa > UINT64_MAX - size || pa + size > UINT64_MAX - (PAGE_SIZE_4K - 1ULL)) {
+        return -1;
+    }
     uint64_t start = pa & ~(PAGE_SIZE_4K - 1ULL);
     uint64_t end = (pa + size + PAGE_SIZE_4K - 1ULL) & ~(PAGE_SIZE_4K - 1ULL);
+    if (end <= start) {
+        return -1;
+    }
     uint64_t perm = rwx_mask & EPT_RWX;
     int rc = 0;
 
@@ -531,7 +542,12 @@ int hv_ept_set_range(HV_GLOBAL *hv, uint64_t pa, uint64_t size, uint64_t rwx_mas
         uint64_t pd_i = (addr >> 21) & 0x1FFULL;
         uint64_t pt_i = (addr >> 12) & 0x1FFULL;
 
-        uint64_t *pdpt = (uint64_t *)(uintptr_t)(hv->ept_pml4_va[pml4_i] & ADDR_MASK_4K);
+        uint64_t pdpt_pa = hv->ept_pml4_va[pml4_i] & ADDR_MASK_4K;
+        if (pdpt_pa == 0) {
+            rc = -1;
+            break;
+        }
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)pdpt_pa;
         uint64_t *pd = split_ept_1g_to_2m(hv, &pdpt[pdpt_i]);
         if (!pd) {
             rc = -1;
@@ -546,6 +562,13 @@ int hv_ept_set_range(HV_GLOBAL *hv, uint64_t pa, uint64_t size, uint64_t rwx_mas
         uint64_t entry = pt[pt_i] & ~EPT_RWX;
         pt[pt_i] = entry | perm;
     }
+    if (rc == 0) {
+        (void)__sync_add_and_fetch(&hv->ept_gen, 1ULL);
+    }
     ept_lock_release(hv);
+    if (rc == 0) {
+        INVEPT_DESC ed = { hv->eptp, 0 };
+        asm_invept(INVEPT_TYPE_SINGLE_CONTEXT, &ed);
+    }
     return rc;
 }

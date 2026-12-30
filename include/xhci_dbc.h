@@ -220,6 +220,8 @@ typedef struct {
     uint8_t           in_next_buf;
     uint8_t           out_next_buf;
     uint8_t           in_busy[DBC_BUF_COUNT];
+    uint8_t           out_trb_buf[DBC_TR_RING_TRBS];
+    uint8_t           in_trb_buf[DBC_TR_RING_TRBS];
 
     uint8_t           initialized;
     uint8_t           configured;

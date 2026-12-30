@@ -59,6 +59,27 @@ static bool char16_icontains(const CHAR16 *hay, UINTN hay_chars, const char *nee
     return false;
 }
 
+static bool char16_matches_filename(const CHAR16 *hay, UINTN hay_chars, const char *name) {
+    UINTN nlen = 0;
+    while (name[nlen]) nlen++;
+    if (nlen == 0 || hay_chars < nlen) return false;
+    UINTN end = hay_chars;
+    while (end > 0 && hay[end - 1] == 0) end--;
+    if (end < nlen) return false;
+    UINTN start = end - nlen;
+    if (start > 0 && hay[start - 1] != '\\' && hay[start - 1] != '/') {
+        return false;
+    }
+    for (UINTN j = 0; j < nlen; j++) {
+        CHAR16 ch = hay[start + j];
+        if (ch >= 'A' && ch <= 'Z') ch = (CHAR16)(ch + ('a' - 'A'));
+        char nc = name[j];
+        if (nc >= 'A' && nc <= 'Z') nc = (char)(nc + ('a' - 'A'));
+        if (ch != (CHAR16)(uint8_t)nc) return false;
+    }
+    return true;
+}
+
 static uint8_t classify_device_path(EFI_DEVICE_PATH_PROTOCOL *dp) {
     if (!dp) return HV_OS_UNKNOWN;
     EFI_DEVICE_PATH_PROTOCOL *cur = dp;
@@ -70,12 +91,12 @@ static uint8_t classify_device_path(EFI_DEVICE_PATH_PROTOCOL *dp) {
             /* Media Device Path -> File Path Node (UTF-16 string) */
             const CHAR16 *path_str = (const CHAR16 *)((const uint8_t *)cur + 4);
             UINTN chars = (len - 4U) / 2U;
-            if (char16_icontains(path_str, chars, "bootmgfw.efi") ||
+            if (char16_matches_filename(path_str, chars, "bootmgfw.efi") ||
                 char16_icontains(path_str, chars, "microsoft")) {
                 return HV_OS_WINDOWS;
             }
-            if (char16_icontains(path_str, chars, "boot.efi") ||
-                char16_icontains(path_str, chars, "coreservices")) {
+            if (char16_matches_filename(path_str, chars, "boot.efi") ||
+                char16_icontains(path_str, chars, "\\coreservices\\")) {
                 return HV_OS_MACOS;
             }
         }
@@ -141,7 +162,9 @@ static uint32_t read_nvram_u32_with_attrs(CHAR16 *name, uint32_t def_val, UINT32
     if (buf[0] >= '0' && buf[0] <= '9') {
         uint32_t val = 0;
         for (UINTN i = 0; i < sz && buf[i] >= '0' && buf[i] <= '9'; i++) {
-            val = val * 10U + (uint32_t)(buf[i] - '0');
+            uint32_t digit = (uint32_t)(buf[i] - '0');
+            if (val > (UINT32_MAX - digit) / 10U) return UINT32_MAX;
+            val = val * 10U + digit;
         }
         return val;
     }
@@ -197,6 +220,11 @@ static VOID EFIAPI ap_subvert_only(VOID *arg) {
     ctx->rc = hv_subvert_cpu(g_hv, ctx->cpu_id);
 }
 
+static VOID EFIAPI ap_devirt_only(VOID *arg) {
+    (void)arg;
+    asm_vmcall(OCHV_HC_MAGIC, OCHV_HC_DEVIRT, 0, 0, NULL);
+}
+
 static void activate_hypervisor_for_macos(void) {
     if (!g_hv || !g_hv->initialized || g_hv_activated) {
         return;
@@ -214,7 +242,10 @@ static void activate_hypervisor_for_macos(void) {
     }
     g_hv->cpu_count = (uint32_t)total_cpus;
 
-    /* Subvert all APs first, then BSP. */
+    /* Subvert all APs first, then BSP. Roll back if any enabled AP fails. */
+    uint8_t ap_ok[HV_MAX_CPUS];
+    memset(ap_ok, 0, sizeof(ap_ok));
+    bool all_aps_ok = true;
     for (UINTN i = 0; i < total_cpus; i++) {
         if (i == bsp_idx || !mp) continue;
         EFI_PROCESSOR_INFORMATION pi;
@@ -223,8 +254,26 @@ static void activate_hypervisor_for_macos(void) {
             (pi.StatusFlag & PROCESSOR_ENABLED_BIT)) {
             AP_LAUNCH_CTX ctx = { (uint32_t)i, -1 };
             BOOLEAN fin = 0;
-            mp->StartupThisAP(mp, ap_subvert_only, i, NULL, 2000000, &ctx, &fin);
+            EFI_STATUS ast = mp->StartupThisAP(mp, ap_subvert_only, i, NULL, 2000000, &ctx, &fin);
+            if (!EFI_ERROR(ast) && fin && ctx.rc == 0) {
+                ap_ok[i] = 1U;
+            } else {
+                all_aps_ok = false;
+                con_printf("[OC-HV] AP %u subversion failed (st=0x%lx fin=%u rc=%d); rolling back.\n",
+                           (unsigned)i, (unsigned long)ast, (unsigned)fin, ctx.rc);
+                break;
+            }
         }
+    }
+
+    if (!all_aps_ok) {
+        for (UINTN i = 0; i < total_cpus; i++) {
+            if (ap_ok[i] && mp) {
+                BOOLEAN fin = 0;
+                mp->StartupThisAP(mp, ap_devirt_only, i, NULL, 2000000, NULL, &fin);
+            }
+        }
+        return;
     }
 
     uint32_t boot_wdt_sec = (g_hv->boot_wdt_enabled && g_hv->boot_wdt_sec > 0)
@@ -233,12 +282,19 @@ static void activate_hypervisor_for_macos(void) {
     if (hv_subvert_cpu(g_hv, (uint32_t)bsp_idx) == 0) {
         g_hv_activated = 1;
         g_hv->active = 1;
-        /* Lock private HV arena + TXHC BAR0 out of EPT01 before handing off to XNU. */
+        /* Hide TXHC BAR0 in EPT01 only when DbC is active; keep EfiReservedMemoryType mapped. */
         asm_vmcall(OCHV_HC_MAGIC, OCHV_HC_PROTECT, 0, 0, NULL);
         if (boot_wdt_sec > 0U) {
             asm_vmcall(OCHV_HC_MAGIC, OCHV_HC_WDT_ARM,
                        (uint64_t)boot_wdt_sec * 1000ULL,
                        OCHV_CMD_REBOOT_ACPI, NULL);
+        }
+    } else {
+        for (UINTN i = 0; i < total_cpus; i++) {
+            if (ap_ok[i] && mp) {
+                BOOLEAN fin = 0;
+                mp->StartupThisAP(mp, ap_devirt_only, i, NULL, 2000000, NULL, &fin);
+            }
         }
     }
 }
@@ -317,11 +373,17 @@ static void discover_pci_and_acpi(HV_GLOBAL *hv) {
         ACPI_RSDP_V2 *rsdp = (ACPI_RSDP_V2 *)g_st->ConfigurationTable[i].VendorTable;
         if (!rsdp || memcmp(rsdp->Signature, "RSD PTR ", 8) != 0 || !rsdp->XsdtAddress) break;
         ACPI_SDT_HEADER *xsdt = (ACPI_SDT_HEADER *)(uintptr_t)rsdp->XsdtAddress;
+        if (memcmp(xsdt->Signature, "XSDT", 4) != 0 || xsdt->Length < sizeof(ACPI_SDT_HEADER)) {
+            break;
+        }
         uint32_t entries = (xsdt->Length - (uint32_t)sizeof(ACPI_SDT_HEADER)) / 8U;
-        uint64_t *ptrs = (uint64_t *)((uint8_t *)xsdt + sizeof(ACPI_SDT_HEADER));
+        const uint8_t *ptrs = (const uint8_t *)xsdt + sizeof(ACPI_SDT_HEADER);
         for (uint32_t j = 0; j < entries; j++) {
-            ACPI_SDT_HEADER *hdr = (ACPI_SDT_HEADER *)(uintptr_t)ptrs[j];
-            if (hdr && memcmp(hdr->Signature, "FACP", 4) == 0 && hdr->Length >= 129U) {
+            uint64_t entry_pa = 0;
+            __builtin_memcpy(&entry_pa, ptrs + (size_t)j * 8U, sizeof(entry_pa));
+            if (!entry_pa) continue;
+            ACPI_SDT_HEADER *hdr = (ACPI_SDT_HEADER *)(uintptr_t)entry_pa;
+            if (memcmp(hdr->Signature, "FACP", 4) == 0 && hdr->Length >= 129U) {
                 ACPI_FADT *fadt = (ACPI_FADT *)hdr;
                 if (fadt->Flags & ACPI_FADT_RESET_REG_SUP) {
                     hv->acpi_reset_ok = 1;
@@ -371,9 +433,16 @@ static uint32_t read_usb_u32_file(EFI_FILE_PROTOCOL *root, CHAR16 *path) {
         return 0U;
     }
     uint32_t val = 0U;
-    for (UINTN i = 0; i < sz && i < 31U; i++) {
+    UINTN i = 0;
+    while (i < sz && i < 31U &&
+           (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+        i++;
+    }
+    for (; i < sz && i < 31U; i++) {
         if (buf[i] >= 48U && buf[i] <= 57U) {
-            val = val * 10U + (uint32_t)(buf[i] - 48U);
+            uint32_t digit = (uint32_t)(buf[i] - 48U);
+            if (val > (UINT32_MAX - digit) / 10U) return UINT32_MAX;
+            val = val * 10U + digit;
         } else {
             break;
         }
@@ -408,9 +477,12 @@ static uint32_t check_usb_activation_flag(EFI_HANDLE ImageHandle, uint32_t *wdt_
     EFI_FILE_PROTOCOL *f = NULL;
     if (root->Open(root, &f, en_path, EFI_FILE_MODE_READ, 0) == EFI_SUCCESS && f) {
         f->Close(f);
-        if (wdt_sec_out) *wdt_sec_out = read_usb_u32_file(root, wdt_path);
-        root->Close(root);
-        return 1U;
+        uint32_t en_val = read_usb_u32_file(root, en_path);
+        if (en_val != 0U) {
+            if (wdt_sec_out) *wdt_sec_out = read_usb_u32_file(root, wdt_path);
+            root->Close(root);
+            return 1U;
+        }
     }
 
     CHAR16 once_path[] = L"EFI\\OC\\ochv.once";
@@ -465,8 +537,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uint64_t pool_pa = 0;
     uint64_t dma_pa = 0xFFFFFFFFULL;
 
-    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, hv_pages, &g_hv_pa)) ||
-        EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, pool_pages, &pool_pa))) {
+    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, hv_pages, &g_hv_pa))) {
+        con_puts("[OC-HV] Reserved memory allocation failed; driver staying inactive.\n");
+        return EFI_SUCCESS;
+    }
+    if (EFI_ERROR(g_bs->AllocatePages(AllocateAnyPages, EfiReservedMemoryType, pool_pages, &pool_pa))) {
+        g_bs->FreePages(g_hv_pa, hv_pages);
+        g_hv_pa = 0;
         con_puts("[OC-HV] Reserved memory allocation failed; driver staying inactive.\n");
         return EFI_SUCCESS;
     }
@@ -501,6 +578,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     if (hv_init_global(g_hv, (void *)(uintptr_t)pool_pa, pool_pa, (uint32_t)pool_pages,
                        g_hv, g_hv_pa, g_hv_bytes) != 0) {
         con_puts("[OC-HV] hv_init_global failed; driver staying inactive.\n");
+        if (dma_st == EFI_SUCCESS) {
+            g_bs->FreePages(dma_pa, dma_pages);
+        }
+        g_bs->FreePages(pool_pa, pool_pages);
+        g_bs->FreePages(g_hv_pa, hv_pages);
+        g_hv = NULL;
+        g_hv_pa = 0;
+        g_hv_bytes = 0;
         return EFI_SUCCESS;
     }
 

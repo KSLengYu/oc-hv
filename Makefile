@@ -18,6 +18,7 @@ MEM_CFLAGS := $(CFLAGS) -fno-builtin
 ASFLAGS    := -target x86_64-unknown-windows
 
 LLD_LINK := $(shell command -v lld-link 2>/dev/null)
+HOST_ARCH_FLAGS := $(if $(filter Darwin,$(shell uname -s)),-target x86_64-apple-darwin,)
 
 COMMON_OBJS := \
 	$(BUILD)/mem.obj \
@@ -74,7 +75,7 @@ $(BUILD)/drv_main.obj: src/driver/main.c include/uefi.h include/arch_x86.h inclu
 
 $(PROBE_EFI): $(COMMON_OBJS) $(BUILD)/probe_main.obj tools/coff2efi.py
 ifdef LLD_LINK
-	$(LLD_LINK) /subsystem:efi_application /entry:efi_main /out:$@ $(COMMON_OBJS) $(BUILD)/probe_main.obj
+	$(LLD_LINK) /release /subsystem:efi_application /entry:efi_main /out:$@ $(COMMON_OBJS) $(BUILD)/probe_main.obj
 else
 	$(PYTHON) tools/coff2efi.py --entry efi_main --subsystem app -o $@ $(COMMON_OBJS) $(BUILD)/probe_main.obj
 endif
@@ -82,7 +83,7 @@ endif
 
 $(TEST_EFI): $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/test_main.obj tools/coff2efi.py
 ifdef LLD_LINK
-	$(LLD_LINK) /subsystem:efi_application /entry:efi_main /out:$@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/test_main.obj
+	$(LLD_LINK) /release /subsystem:efi_application /entry:efi_main /out:$@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/test_main.obj
 else
 	$(PYTHON) tools/coff2efi.py --entry efi_main --subsystem app -o $@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/test_main.obj
 endif
@@ -90,19 +91,19 @@ endif
 
 $(DRV_EFI): $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/drv_main.obj tools/coff2efi.py
 ifdef LLD_LINK
-	$(LLD_LINK) /subsystem:efi_runtime_driver /entry:efi_main /out:$@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/drv_main.obj
+	$(LLD_LINK) /release /subsystem:efi_runtime_driver /entry:efi_main /out:$@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/drv_main.obj
 else
 	$(PYTHON) tools/coff2efi.py --entry efi_main --subsystem runtime -o $@ $(COMMON_OBJS) $(HV_OBJS) $(BUILD)/drv_main.obj
 endif
 	$(PYTHON) tools/coff2efi.py --verify $@
 
 $(AGENTD): macos/ochv_agentd.c | $(BUILD)
-	$(CC) -O2 -Wall -Wextra -Werror $< -o $@
+	$(CC) $(HOST_ARCH_FLAGS) -O2 -Wall -Wextra -Werror $< -o $@
 
-test:
+test: | $(BUILD)
 	$(PYTHON) tests/test_coff2efi.py
 	$(PYTHON) tests/test_parse_hii.py
-	$(CC) -O2 -Wall -Wextra -Werror -Iinclude tests/test_mtrr_ept.c src/hv/paging_ept.c -o $(BUILD)/test_mtrr_ept
+	$(CC) $(HOST_ARCH_FLAGS) -O2 -Wall -Wextra -Werror -Iinclude tests/test_mtrr_ept.c src/hv/paging_ept.c -o $(BUILD)/test_mtrr_ept
 	$(BUILD)/test_mtrr_ept
 
 clean:

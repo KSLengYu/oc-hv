@@ -6,7 +6,9 @@
  * Build: clang -O2 -Wall -Wextra -Werror macos/ochv_agentd.c -o build/ochv-agentd
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -102,9 +104,128 @@ static const char *mode_name(uint8_t m) {
 }
 
 static uint64_t now_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool parse_u32_range(const char *s, uint32_t min_v, uint32_t max_v, uint32_t *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < min_v || v > max_v) {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+static bool parse_mode_strict(const char *s, uint8_t *out) {
+    if (!s) return false;
+    if (strcmp(s, "acpi") == 0) { *out = OCHV_CMD_REBOOT_ACPI; return true; }
+    if (strcmp(s, "warm") == 0) { *out = OCHV_CMD_REBOOT_WARM; return true; }
+    if (strcmp(s, "cold") == 0) { *out = OCHV_CMD_REBOOT_COLD; return true; }
+    return false;
+}
+
+static bool ct_equal(const char *a, size_t alen, const char *b, size_t blen) {
+    unsigned char diff = (alen == blen) ? 0U : 1U;
+    size_t n = (alen < blen) ? alen : blen;
+    for (size_t i = 0; i < n; i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+static bool load_token_file(const char *path, char *buf, size_t cap) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    size_t n = fread(buf, 1, cap - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+        buf[--n] = '\0';
+    }
+    return n > 0;
+}
+
+static bool check_bearer_auth(const char *req, const char *token) {
+    if (!token || token[0] == '\0') return true;
+    const char *hdr_end = strstr(req, "\r\n\r\n");
+    size_t hlen = hdr_end ? (size_t)(hdr_end - req) : strlen(req);
+    const char *p = req;
+    const char *end = req + hlen;
+    const char *line = strstr(p, "\r\n");
+    if (!line || line >= end) return false;
+    p = line + 2;
+    while (p < end) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol > end) eol = end;
+        if ((size_t)(eol - p) >= 14U && strncasecmp(p, "Authorization:", 14) == 0) {
+            const char *v = p + 14;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            if ((size_t)(eol - v) >= 7U && strncasecmp(v, "Bearer ", 7) == 0) {
+                v += 7;
+                return ct_equal(v, (size_t)(eol - v), token, strlen(token));
+            }
+            return false;
+        }
+        if (eol == end) break;
+        p = eol + 2;
+    }
+    return false;
+}
+
+static bool parse_request_line(const char *req, char *method, size_t mcap,
+                               char *path, size_t pcap, char *query, size_t qcap) {
+    const char *eol = strstr(req, "\r\n");
+    if (!eol) eol = req + strlen(req);
+    const char *sp1 = memchr(req, ' ', (size_t)(eol - req));
+    if (!sp1 || sp1 == req) return false;
+    size_t mlen = (size_t)(sp1 - req);
+    if (mlen >= mcap) return false;
+    memcpy(method, req, mlen);
+    method[mlen] = '\0';
+
+    const char *t0 = sp1 + 1;
+    const char *sp2 = memchr(t0, ' ', (size_t)(eol - t0));
+    const char *t_end = sp2 ? sp2 : eol;
+    const char *qm = memchr(t0, '?', (size_t)(t_end - t0));
+    const char *p_end = qm ? qm : t_end;
+    size_t plen = (size_t)(p_end - t0);
+    if (plen == 0 || plen >= pcap) return false;
+    memcpy(path, t0, plen);
+    path[plen] = '\0';
+
+    if (qm && qm + 1 < t_end) {
+        size_t qlen = (size_t)(t_end - (qm + 1));
+        if (qlen >= qcap) return false;
+        memcpy(query, qm + 1, qlen);
+        query[qlen] = '\0';
+    } else {
+        query[0] = '\0';
+    }
+    return true;
+}
+
+static bool query_get_param(const char *query, const char *key, char *val, size_t vcap) {
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t slen = amp ? (size_t)(amp - p) : strlen(p);
+        if (slen > klen + 1U && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            size_t vlen = slen - klen - 1U;
+            if (vlen >= vcap) return false;
+            memcpy(val, p + klen + 1U, vlen);
+            val[vlen] = '\0';
+            return true;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return false;
 }
 
 static int format_status_json(char *buf, size_t cap, bool lease_mode, int64_t lease_rem_ms) {
@@ -139,6 +260,19 @@ static int format_status_json(char *buf, size_t cap, bool lease_mode, int64_t le
     );
 }
 
+static void write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+}
+
 static void send_http(int fd, int code, const char *status, const char *body) {
     char hdr[256];
     int blen = (int)strlen(body);
@@ -147,15 +281,33 @@ static void send_http(int fd, int code, const char *status, const char *body) {
         "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
         code, status, blen
     );
-    (void)write(fd, hdr, (size_t)hlen);
-    (void)write(fd, body, (size_t)blen);
+    if (hlen > 0) {
+        if ((size_t)hlen >= sizeof(hdr)) hlen = (int)sizeof(hdr) - 1;
+        write_all(fd, hdr, (size_t)hlen);
+    }
+    if (blen > 0) {
+        write_all(fd, body, (size_t)blen);
+    }
 }
 
-static int run_serve(int port, uint32_t wdt_sec, bool lease_mode, uint32_t lease_sec, uint8_t mode) {
+static int run_serve(const char *bind_ip, int port, uint32_t wdt_sec, bool lease_mode,
+                     uint32_t lease_sec, uint8_t mode, const char *token) {
     uint64_t out[4] = { 0 };
     if (!safe_vmcall(OCHV_HC_PING, 0, 0, out) || out[0] != 0x474E4F50ULL) {
         fprintf(stderr, "OC-HV Ring -1 hypervisor is not active (VMCALL unavailable).\n");
         return 1;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+
+    struct in_addr bind_addr;
+    if (inet_pton(AF_INET, bind_ip, &bind_addr) != 1) {
+        fprintf(stderr, "Invalid --bind IPv4 address: %s\n", bind_ip);
+        return 2;
+    }
+    if (strcmp(bind_ip, "127.0.0.1") != 0 && (!token || token[0] == '\0')) {
+        fprintf(stderr, "WARNING: binding to %s without OCHV_TOKEN/--token-file; POST endpoints are unauthenticated.\n",
+                bind_ip);
     }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -169,7 +321,7 @@ static int run_serve(int port, uint32_t wdt_sec, bool lease_mode, uint32_t lease
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr = bind_addr;
     addr.sin_port = htons((uint16_t)port);
     if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind");
@@ -186,11 +338,12 @@ static int run_serve(int port, uint32_t wdt_sec, bool lease_mode, uint32_t lease
     signal(SIGTERM, on_term);
 
     safe_vmcall(OCHV_HC_WDT_ARM, (uint64_t)wdt_sec * 1000ULL, mode, out);
-    uint64_t lease_deadline = now_ms() + (uint64_t)(lease_sec * 2U) * 1000ULL;
+    uint64_t lease_deadline = now_ms() + (uint64_t)lease_sec * 2000ULL;
     uint64_t last_pet = now_ms();
 
-    printf("ochv-agentd listening on 0.0.0.0:%d (wdt=%us mode=%s lease_mode=%s lease=%us)\n",
-           port, wdt_sec, mode_name(mode), lease_mode ? "on" : "off", lease_sec);
+    printf("ochv-agentd listening on %s:%d (wdt=%us mode=%s lease_mode=%s lease=%us auth=%s)\n",
+           bind_ip, port, wdt_sec, mode_name(mode), lease_mode ? "on" : "off", lease_sec,
+           (token && token[0]) ? "bearer" : "off");
     fflush(stdout);
 
     while (!g_stop) {
@@ -214,47 +367,81 @@ static int run_serve(int port, uint32_t wdt_sec, bool lease_mode, uint32_t lease
         int cli = accept(srv, NULL, NULL);
         if (cli < 0) continue;
 
-        char req[1024];
-        ssize_t n = read(cli, req, sizeof(req) - 1);
-        if (n <= 0) {
+        struct timeval rto = { 1, 0 };
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof(rto));
+        setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &rto, sizeof(rto));
+
+        char req[2048];
+        size_t total = 0;
+        while (total < sizeof(req) - 1) {
+            ssize_t n = read(cli, req + total, sizeof(req) - 1 - total);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            total += (size_t)n;
+            req[total] = '\0';
+            if (strstr(req, "\r\n\r\n") != NULL) break;
+        }
+        if (total == 0) {
             close(cli);
             continue;
         }
-        req[n] = '\0';
+        req[total] = '\0';
+
+        char method[16], path[128], query[256];
+        if (!parse_request_line(req, method, sizeof(method), path, sizeof(path), query, sizeof(query))) {
+            send_http(cli, 400, "Bad Request", "{\"error\":\"bad_request\"}\n");
+            close(cli);
+            continue;
+        }
+
+        bool is_post = (strcmp(method, "POST") == 0);
+        if (is_post && !check_bearer_auth(req, token)) {
+            send_http(cli, 401, "Unauthorized", "{\"error\":\"unauthorized\"}\n");
+            close(cli);
+            continue;
+        }
 
         char body[512];
-        if (strncmp(req, "GET /status", 11) == 0) {
+        if (strcmp(method, "GET") == 0 && strcmp(path, "/status") == 0) {
             format_status_json(body, sizeof(body), lease_mode, lease_rem);
             send_http(cli, 200, "OK", body);
-        } else if (strncmp(req, "POST /lease", 11) == 0) {
+        } else if (is_post && strcmp(path, "/lease") == 0) {
             uint32_t sec = lease_sec;
-            const char *q = strstr(req, "sec=");
-            if (q) {
-                int v = atoi(q + 4);
-                if (v >= 5 && v <= 600) sec = (uint32_t)v;
+            char qv[32];
+            if (query_get_param(query, "sec", qv, sizeof(qv))) {
+                if (!parse_u32_range(qv, 5U, 600U, &sec)) {
+                    send_http(cli, 400, "Bad Request", "{\"error\":\"invalid_sec\"}\n");
+                    close(cli);
+                    continue;
+                }
             }
             lease_deadline = now_ms() + (uint64_t)sec * 1000ULL;
             safe_vmcall(OCHV_HC_WDT_PET, 0, 0, out);
             last_pet = now_ms();
             snprintf(body, sizeof(body), "{\"ok\":true,\"lease_sec\":%u}\n", sec);
             send_http(cli, 200, "OK", body);
-        } else if (strncmp(req, "POST /pet", 9) == 0) {
+        } else if (is_post && strcmp(path, "/pet") == 0) {
             safe_vmcall(OCHV_HC_WDT_PET, 0, 0, out);
             last_pet = now_ms();
             snprintf(body, sizeof(body), "{\"ok\":true,\"remaining_ms\":%llu}\n",
                      (unsigned long long)out[1]);
             send_http(cli, 200, "OK", body);
-        } else if (strncmp(req, "POST /disarm", 12) == 0) {
+        } else if (is_post && strcmp(path, "/disarm") == 0) {
             safe_vmcall(OCHV_HC_WDT_DISARM, 0, 0, out);
             snprintf(body, sizeof(body), "{\"ok\":true,\"wdt_armed\":false}\n");
             send_http(cli, 200, "OK", body);
-        } else if (strncmp(req, "POST /force-reboot", 18) == 0) {
+        } else if (is_post && strcmp(path, "/force-reboot") == 0) {
             uint8_t rmode = mode;
-            const char *mq = strstr(req, "mode=");
-            if (mq) {
-                if (strncmp(mq + 5, "cold", 4) == 0) rmode = OCHV_CMD_REBOOT_COLD;
-                else if (strncmp(mq + 5, "warm", 4) == 0) rmode = OCHV_CMD_REBOOT_WARM;
-                else if (strncmp(mq + 5, "acpi", 4) == 0) rmode = OCHV_CMD_REBOOT_ACPI;
+            char qv[32];
+            if (query_get_param(query, "mode", qv, sizeof(qv))) {
+                if (!parse_mode_strict(qv, &rmode)) {
+                    send_http(cli, 400, "Bad Request", "{\"error\":\"invalid_mode\"}\n");
+                    close(cli);
+                    continue;
+                }
             }
             snprintf(body, sizeof(body), "{\"ok\":true,\"rebooting\":\"%s\"}\n", mode_name(rmode));
             send_http(cli, 200, "OK", body);
@@ -285,9 +472,10 @@ static void usage(const char *prog) {
         "  disarm\n"
         "  boot-ok   (alias for disarm; called at end of macOS boot)\n"
         "  reboot [--mode acpi|warm|cold]\n"
-        "  serve [--port 17480] [--wdt-sec 20] [--lease-mode] [--lease-sec 25] [--mode acpi|warm|cold]\n"
-        "NVRAM switches (GUID 7A4F4348-5600-4E56-9100-4F4348560001):\n"
-        "  OcHvEnable=0|1          (default 1; 0 skips Ring -1 completely)\n"
+        "  serve [--bind 127.0.0.1] [--port 17480] [--wdt-sec 20] [--lease-mode] [--lease-sec 25]\n"
+        "        [--mode acpi|warm|cold] [--token-file <path>]  (or env OCHV_TOKEN)\n"
+        "NVRAM switches (fallback GUID 7A4F4348-5600-4E56-9100-4F4348560001):\n"
+        "  OcHvEnable=0|1             (default 0; FAT32 EFI\\OC\\ochv.enabled/ochv.once take precedence)\n"
         "  OcHvBootWdtSec=<0|15..600> (default 0; arms progress-bar watchdog in OcHv.efi)\n",
         prog
     );
@@ -321,10 +509,19 @@ int main(int argc, char **argv) {
         return strstr(buf, "\"hv_active\":true") ? 0 : 1;
     }
     if (strcmp(cmd, "arm") == 0 && argc >= 3) {
-        uint32_t sec = (uint32_t)atoi(argv[2]);
+        uint32_t sec = 0;
+        if (!parse_u32_range(argv[2], 1U, 600U, &sec)) {
+            fprintf(stderr, "Invalid seconds (expected 1..600): %s\n", argv[2]);
+            return 2;
+        }
         uint8_t mode = OCHV_CMD_REBOOT_ACPI;
         for (int i = 3; i + 1 < argc; i++) {
-            if (strcmp(argv[i], "--mode") == 0) mode = parse_mode(argv[++i]);
+            if (strcmp(argv[i], "--mode") == 0) {
+                if (!parse_mode_strict(argv[++i], &mode)) {
+                    fprintf(stderr, "Invalid mode (expected acpi|warm|cold): %s\n", argv[i]);
+                    return 2;
+                }
+            }
         }
         if (!safe_vmcall(OCHV_HC_WDT_ARM, (uint64_t)sec * 1000ULL, mode, out)) {
             fprintf(stderr, "OC-HV Ring -1 inactive.\n");
@@ -365,19 +562,60 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(cmd, "serve") == 0) {
-        int port = 17480;
-        uint32_t wdt_sec = 20;
-        uint32_t lease_sec = 25;
+        const char *bind_ip = "127.0.0.1";
+        uint32_t port = 17480U;
+        uint32_t wdt_sec = 20U;
+        uint32_t lease_sec = 25U;
         bool lease_mode = false;
         uint8_t mode = OCHV_CMD_REBOOT_ACPI;
+        const char *token_file = NULL;
+        char token_buf[256];
+        token_buf[0] = '\0';
+        const char *token = NULL;
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
-            else if (strcmp(argv[i], "--wdt-sec") == 0 && i + 1 < argc) wdt_sec = (uint32_t)atoi(argv[++i]);
-            else if (strcmp(argv[i], "--lease-sec") == 0 && i + 1 < argc) lease_sec = (uint32_t)atoi(argv[++i]);
-            else if (strcmp(argv[i], "--lease-mode") == 0) lease_mode = true;
-            else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = parse_mode(argv[++i]);
+            if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+                bind_ip = argv[++i];
+            } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+                if (!parse_u32_range(argv[++i], 1U, 65535U, &port)) {
+                    fprintf(stderr, "Invalid --port (expected 1..65535): %s\n", argv[i]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--wdt-sec") == 0 && i + 1 < argc) {
+                if (!parse_u32_range(argv[++i], 1U, 600U, &wdt_sec)) {
+                    fprintf(stderr, "Invalid --wdt-sec (expected 1..600): %s\n", argv[i]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--lease-sec") == 0 && i + 1 < argc) {
+                if (!parse_u32_range(argv[++i], 5U, 600U, &lease_sec)) {
+                    fprintf(stderr, "Invalid --lease-sec (expected 5..600): %s\n", argv[i]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--lease-mode") == 0) {
+                lease_mode = true;
+            } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+                if (!parse_mode_strict(argv[++i], &mode)) {
+                    fprintf(stderr, "Invalid --mode (expected acpi|warm|cold): %s\n", argv[i]);
+                    return 2;
+                }
+            } else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
+                token_file = argv[++i];
+            } else {
+                fprintf(stderr, "Unknown or incomplete option: %s\n", argv[i]);
+                usage(argv[0]);
+                return 2;
+            }
         }
-        return run_serve(port, wdt_sec, lease_mode, lease_sec, mode);
+        if (token_file) {
+            if (!load_token_file(token_file, token_buf, sizeof(token_buf))) {
+                fprintf(stderr, "Failed to read non-empty token from %s\n", token_file);
+                return 2;
+            }
+            token = token_buf;
+        } else {
+            const char *env_tok = getenv("OCHV_TOKEN");
+            if (env_tok && env_tok[0] != '\0') token = env_tok;
+        }
+        return run_serve(bind_ip, (int)port, wdt_sec, lease_mode, lease_sec, mode, token);
     }
 
     usage(argv[0]);
