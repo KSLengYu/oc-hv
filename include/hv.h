@@ -144,6 +144,7 @@ typedef struct _HV_VCPU {
     uint32_t        ept_vio_streak;
     uint64_t        last_ept_vio_gpa;
     uint64_t        local_ept_gen;
+    uint64_t        proc_ctls_msr;
 
     HV_NESTED_STATE nested;
     DEVIRT_STATE    devirt;
@@ -216,6 +217,9 @@ struct _HV_GLOBAL {
     int32_t        wdt_remaining_ms;
     uint32_t       wdt_tick_ms;
     uint32_t       wdt_pet_count;
+    uint64_t       tsc_khz;
+    volatile uint64_t wdt_deadline_tsc;
+    uint8_t        dbc_requested;
 
     /* Fault / control flags */
     uint8_t        nested_enabled;

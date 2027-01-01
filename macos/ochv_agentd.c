@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
 #include <setjmp.h>
@@ -17,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -487,6 +490,63 @@ static void usage(const char *prog) {
     );
 }
 
+static bool tcp_port_22_ready(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(22);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc == 0) {
+        close(fd);
+        return true;
+    }
+    if (errno != EINPROGRESS) {
+        close(fd);
+        return false;
+    }
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    struct timeval tv = { 0, 200000 };
+    rc = select(fd + 1, NULL, &wfds, NULL, &tv);
+    bool ok = false;
+    if (rc > 0) {
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+            ok = true;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static bool xegfx_boot_ready(void) {
+    char ba[1024];
+    memset(ba, 0, sizeof(ba));
+    size_t blen = sizeof(ba) - 1U;
+    if (sysctlbyname("kern.bootargs", ba, &blen, NULL, 0) == 0) {
+        if (strstr(ba, "-xegfxoff") != NULL) {
+            return true;
+        }
+    }
+    int stage = 0;
+    size_t slen = sizeof(stage);
+    if (sysctlbyname("debug.xegfx_stage", &stage, &slen, NULL, 0) == 0) {
+        return stage >= 7;
+    }
+    return true;
+}
+
+static bool windowserver_ready(void) {
+    return system("/usr/bin/pgrep -qx WindowServer >/dev/null 2>&1") == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(argv[0]);
@@ -544,16 +604,42 @@ int main(int argc, char **argv) {
         printf("WDT petted (remaining=%llums)\n", (unsigned long long)out[1]);
         return 0;
     }
-    if (strcmp(cmd, "disarm") == 0 || strcmp(cmd, "boot-ok") == 0) {
+    if (strcmp(cmd, "disarm") == 0) {
         if (!safe_vmcall(OCHV_HC_WDT_DISARM, 0, 0, out)) {
             fprintf(stderr, "OC-HV Ring -1 inactive.\n");
             return 1;
         }
-        if (strcmp(cmd, "boot-ok") == 0) {
-            printf("Boot OK: Ring -1 boot watchdog disarmed.\n");
-        } else {
-            printf("WDT disarmed.\n");
+        printf("WDT disarmed.\n");
+        return 0;
+    }
+    if (strcmp(cmd, "boot-ok") == 0) {
+        if (access("/etc/ochv.hold_boot_ok", F_OK) == 0) {
+            printf("boot-ok: held by /etc/ochv.hold_boot_ok (waiting for remote SSH disarm)\n");
+            return 0;
         }
+        bool ready = false;
+        for (int iter = 0; iter < 75; iter++) {
+            bool ssh_up = tcp_port_22_ready();
+            bool xe_ok = xegfx_boot_ready();
+            bool ws_up = windowserver_ready();
+            if (ws_up && xe_ok && (ssh_up || iter >= 35)) {
+                sleep(8);
+                if (windowserver_ready() && xegfx_boot_ready()) {
+                    ready = true;
+                    break;
+                }
+            }
+            sleep(1);
+        }
+        if (!ready) {
+            fprintf(stderr, "boot-ok: system not ready before timeout; leaving Ring -1 WDT armed.\n");
+            return 1;
+        }
+        if (!safe_vmcall(OCHV_HC_WDT_DISARM, 0, 0, out)) {
+            fprintf(stderr, "OC-HV Ring -1 inactive.\n");
+            return 1;
+        }
+        printf("Boot OK: Ring -1 boot watchdog disarmed after readiness check.\n");
         return 0;
     }
     if (strcmp(cmd, "reboot") == 0) {

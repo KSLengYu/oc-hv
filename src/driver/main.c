@@ -37,6 +37,14 @@ static EFI_EXIT_BOOT_SERVICES  g_orig_exit_boot_services = NULL;
 
 static uint8_t g_bypass_requested = 0;
 static uint8_t g_hv_activated = 0;
+static uint8_t g_dbc_requested = 0;
+static uint8_t g_inject_fallback_args = 0;
+static char    g_fallback_args[128];
+
+static EFI_GUID g_apple_boot_guid = {
+    0x7C436110, 0xAB2A, 0x4BBB,
+    { 0xA8, 0x80, 0xFE, 0x41, 0x99, 0x5C, 0x9F, 0x82 }
+};
 
 static bool char16_icontains(const CHAR16 *hay, UINTN hay_chars, const char *needle) {
     UINTN nlen = 0;
@@ -186,6 +194,44 @@ static EFI_STATUS EFIAPI hook_load_image(
             g_bypass_requested = 0;
             if (os == HV_OS_MACOS) {
                 check_escape_bypass();
+                if (g_inject_fallback_args && g_fallback_args[0] &&
+                    g_st && g_st->RuntimeServices &&
+                    g_st->RuntimeServices->GetVariable &&
+                    g_st->RuntimeServices->SetVariable) {
+                    char ba_buf[1024];
+                    memset(ba_buf, 0, sizeof(ba_buf));
+                    UINTN ba_sz = sizeof(ba_buf) - 1U;
+                    UINT32 attrs = 7U;
+                    EFI_STATUS gst = g_st->RuntimeServices->GetVariable(
+                        L"boot-args", &g_apple_boot_guid, &attrs, &ba_sz, ba_buf);
+                    if (EFI_ERROR(gst)) {
+                        ba_buf[0] = '\0';
+                        ba_sz = 0U;
+                        attrs = 7U;
+                    }
+                    while (ba_sz > 0U && ba_buf[ba_sz - 1U] == '\0') {
+                        ba_sz--;
+                    }
+                    while (ba_sz > 0U && (ba_buf[ba_sz - 1U] == ' ' || ba_buf[ba_sz - 1U] == '\t')) {
+                        ba_sz--;
+                    }
+                    UINTN fb_len = 0U;
+                    while (g_fallback_args[fb_len] && fb_len < sizeof(g_fallback_args) - 1U) {
+                        fb_len++;
+                    }
+                    UINTN sep = (ba_sz > 0U) ? 1U : 0U;
+                    if (ba_sz + sep + fb_len + 1U <= sizeof(ba_buf)) {
+                        if (sep) ba_buf[ba_sz++] = ' ';
+                        for (UINTN k = 0; k < fb_len; k++) {
+                            ba_buf[ba_sz++] = g_fallback_args[k];
+                        }
+                        ba_buf[ba_sz++] = '\0';
+                        g_st->RuntimeServices->SetVariable(
+                            L"boot-args", &g_apple_boot_guid, attrs ? attrs : 7U, ba_sz, ba_buf);
+                        con_printf("[OC-HV] Trial fallback active; appended boot-args: %s\n", g_fallback_args);
+                    }
+                    g_inject_fallback_args = 0;
+                }
             }
         }
     }
@@ -230,8 +276,19 @@ static void activate_hypervisor_for_macos(void) {
         return;
     }
 
-    /* Leave TXHC untouched so native USB-NCM / Type-C works identically in macOS & Windows. */
-    (void)g_txhc_pci;
+    /* Optionally activate Ring -1 xHCI DbC before subversion if EFI\OC\ochv.dbc is enabled. */
+    if (g_dbc_requested && g_txhc_pci && g_hv->txhc_present && g_hv->txhc_bar0 && g_hv->txhc_dbc_offset) {
+        g_txhc_pci->Attributes(g_txhc_pci, EfiPciIoAttributeOperationEnable,
+                               EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER, NULL);
+        if (hv_start_ring_minus1_dbc(g_hv) == 0) {
+            con_printf("[OC-HV] Ring -1 xHCI DbC active on TXHC (off=0x%x).\n", g_hv->txhc_dbc_offset);
+        } else {
+            con_puts("[OC-HV] WARNING: hv_start_ring_minus1_dbc failed; continuing without DbC.\n");
+        }
+    } else {
+        /* Leave TXHC untouched so native USB-NCM / Type-C works identically in macOS & Windows. */
+        (void)g_txhc_pci;
+    }
 
     EFI_MP_SERVICES_PROTOCOL *mp = NULL;
     UINTN total_cpus = 1, enabled = 1, bsp_idx = 0;
@@ -450,6 +507,94 @@ static uint32_t read_usb_u32_file(EFI_FILE_PROTOCOL *root, CHAR16 *path) {
     return val;
 }
 
+static void read_usb_ascii_file(EFI_FILE_PROTOCOL *root, CHAR16 *path, char *out, UINTN out_cap) {
+    if (!out || out_cap == 0U) return;
+    out[0] = '\0';
+    if (!root || !root->Open || !path) return;
+    EFI_FILE_PROTOCOL *f = NULL;
+    if (root->Open(root, &f, path, EFI_FILE_MODE_READ, 0) != EFI_SUCCESS || !f) {
+        return;
+    }
+    UINTN max_read = (out_cap > 121U) ? 120U : (out_cap - 1U);
+    UINTN sz = max_read;
+    EFI_STATUS rst = f->Read ? f->Read(f, &sz, out) : EFI_UNSUPPORTED;
+    f->Close(f);
+    if (EFI_ERROR(rst) || sz == 0U) {
+        out[0] = '\0';
+        return;
+    }
+    UINTN w = 0U;
+    for (UINTN i = 0U; i < sz && i < max_read; i++) {
+        char c = out[i];
+        if (c == '\0' || c == '\r' || c == '\n') break;
+        if ((unsigned char)c >= 0x20U && (unsigned char)c <= 0x7EU) {
+            out[w++] = c;
+        }
+    }
+    while (w > 0U && (out[w - 1U] == ' ' || out[w - 1U] == '\t')) {
+        w--;
+    }
+    out[w] = '\0';
+}
+
+static void handle_usb_aux_flags(EFI_FILE_PROTOCOL *root) {
+    if (!root || !root->Open) return;
+
+    CHAR16 dbc_path[] = L"EFI\\OC\\ochv.dbc";
+    if (read_usb_u32_file(root, dbc_path) != 0U) {
+        g_dbc_requested = 1;
+    }
+
+    CHAR16 trial_path[] = L"EFI\\OC\\ochv.trial";
+    EFI_FILE_PROTOCOL *tf = NULL;
+    if (root->Open(root, &tf, trial_path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS && tf) {
+        uint32_t tval = 0U;
+        char tbuf[16];
+        memset(tbuf, 0, sizeof(tbuf));
+        UINTN tsz = 15U;
+        if (tf->Read && tf->Read(tf, &tsz, tbuf) == EFI_SUCCESS && tsz > 0U) {
+            for (UINTN i = 0U; i < tsz; i++) {
+                if (tbuf[i] >= '0' && tbuf[i] <= '9') {
+                    tval = tval * 10U + (uint32_t)(tbuf[i] - '0');
+                } else if (tbuf[i] == ' ' || tbuf[i] == '\t') {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (tval == 1U) {
+            /* Delete & recreate with "2\n" so no stale trailing bytes remain. */
+            tf->Delete(tf);
+            if (root->Flush) root->Flush(root);
+            EFI_FILE_PROTOCOL *nw = NULL;
+            if (root->Open(root, &nw, trial_path,
+                           EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0) == EFI_SUCCESS && nw) {
+                char two[2] = { '2', '\n' };
+                UINTN wsz = 2U;
+                if (nw->Write) nw->Write(nw, &wsz, two);
+                if (nw->Flush) nw->Flush(nw);
+                nw->Close(nw);
+            }
+            if (root->Flush) root->Flush(root);
+            con_puts("[OC-HV] Trial boot #1 armed (ochv.trial: 1 -> 2).\n");
+        } else if (tval >= 2U) {
+            tf->Delete(tf);
+            if (root->Flush) root->Flush(root);
+            CHAR16 fb_path[] = L"EFI\\OC\\ochv.fallback";
+            read_usb_ascii_file(root, fb_path, g_fallback_args, sizeof(g_fallback_args));
+            if (g_fallback_args[0]) {
+                g_inject_fallback_args = 1;
+                con_printf("[OC-HV] Trial boot #2 recovery! Will inject: %s\n", g_fallback_args);
+            } else {
+                con_puts("[OC-HV] Trial boot #2 detected (ochv.trial cleared; no ochv.fallback).\n");
+            }
+        } else {
+            tf->Close(tf);
+        }
+    }
+}
+
 static uint32_t check_usb_activation_flag(EFI_HANDLE ImageHandle, uint32_t *wdt_sec_out) {
     if (wdt_sec_out) *wdt_sec_out = 0U;
     EFI_FILE_PROTOCOL *root = NULL;
@@ -471,6 +616,8 @@ static uint32_t check_usb_activation_flag(EFI_HANDLE ImageHandle, uint32_t *wdt_
         }
     }
     if (!root) return 0U;
+
+    handle_usb_aux_flags(root);
 
     CHAR16 en_path[] = L"EFI\\OC\\ochv.enabled";
     CHAR16 wdt_path[] = L"EFI\\OC\\ochv.wdt";
@@ -555,6 +702,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     g_hv->preempt_bsp_only = 1;
     g_hv->keep_ap_awake_pre_sipi = 1;
     g_hv->boot_diag_bar = 0;
+    g_hv->dbc_requested = g_dbc_requested;
+    {
+        uint64_t khz = 2400000ULL;
+        if (g_bs && g_bs->Stall) {
+            uint64_t t0 = rdtsc();
+            g_bs->Stall(10000);
+            uint64_t t1 = rdtsc();
+            uint64_t meas = (t1 > t0) ? ((t1 - t0) / 10ULL) : 0ULL;
+            if (meas >= 500000ULL && meas <= 10000000ULL) {
+                khz = meas;
+            }
+        }
+        g_hv->tsc_khz = khz;
+    }
     {
         EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
         if (g_bs->LocateProtocol(&g_gop_guid, NULL, (VOID **)&gop) == EFI_SUCCESS &&

@@ -352,6 +352,9 @@ int hv_init_global(HV_GLOBAL *hv, void *pool_va, uint64_t pool_pa, uint32_t pool
     hv->nested_enabled = 1;
     hv->wdt_tick_ms = HV_PREEMPT_TICK_MS;
     hv->wdt_reset_mode = OCHV_CMD_REBOOT_ACPI;
+    if (hv->tsc_khz == 0ULL) {
+        hv->tsc_khz = 2400000ULL;
+    }
 
     hv_capture_bsp_vmx_info(hv);
 
@@ -616,13 +619,15 @@ int hv_prepare_vmcs(HV_VCPU *vcpu, uint64_t guest_rsp, uint64_t guest_rip) {
     }
     vcpu->virtual_nmis_enabled = ((pin_ctl & (PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS)) ==
                                   (PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS)) ? 1U : 0U;
+    uint64_t proc_ctls_msr = rdmsr(use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS);
+    vcpu->proc_ctls_msr = proc_ctls_msr;
     uint32_t proc_desired = CPU_BASED_USE_MSR_BITMAPS | CPU_BASED_ACTIVATE_SECONDARY;
     if (hv->keep_ap_awake_pre_sipi && vcpu->cpu_id > 0) {
         proc_desired |= CPU_BASED_MWAIT_EXITING | CPU_BASED_HLT_EXITING;
+    } else if (vcpu->cpu_id == 0 && hv->wdt_armed) {
+        proc_desired |= CPU_BASED_MWAIT_EXITING | CPU_BASED_HLT_EXITING;
     }
-    uint32_t proc_ctl = adjust_vmx_ctl(
-        proc_desired,
-        rdmsr(use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS));
+    uint32_t proc_ctl = adjust_vmx_ctl(proc_desired, proc_ctls_msr);
     uint32_t proc2_ctl = adjust_vmx_ctl(
         SECONDARY_ENABLE_EPT | SECONDARY_ENABLE_RDTSCP | SECONDARY_ENABLE_VPID |
         SECONDARY_UNRESTRICTED_GUEST | SECONDARY_ENABLE_INVPCID | SECONDARY_ENABLE_XSAVES |
@@ -869,9 +874,37 @@ static void dbc_send_rsp(HV_GLOBAL *hv, uint8_t rsp_cmd, uint16_t seq,
     xhci_dbc_send(&hv->dbc, tx, (uint32_t)sizeof(hdr) + plen);
 }
 
+static void hv_sync_bsp_wdt_intercepts(HV_VCPU *vcpu) {
+    if (!vcpu || !vcpu->hv || vcpu->cpu_id != 0 || vcpu->proc_ctls_msr == 0ULL) {
+        return;
+    }
+    uint32_t cur = (uint32_t)vmcs_read(VMCS_CPU_BASED_VM_EXEC_CONTROL);
+    uint32_t desired = vcpu->hv->wdt_armed
+        ? (cur | CPU_BASED_HLT_EXITING | CPU_BASED_MWAIT_EXITING)
+        : (cur & ~(CPU_BASED_HLT_EXITING | CPU_BASED_MWAIT_EXITING));
+    uint32_t adj = adjust_vmx_ctl(desired, vcpu->proc_ctls_msr);
+    if (adj != cur) {
+        vmcs_write(VMCS_CPU_BASED_VM_EXEC_CONTROL, adj);
+    }
+}
+
 void hv_do_reset(const HV_GLOBAL *hv, uint8_t cmd) {
-    if (cmd == OCHV_CMD_REBOOT_ACPI && hv->acpi_reset_ok) {
-        hw_reset_acpi(&hv->acpi_reset_reg, hv->acpi_reset_val);
+    if (cmd == OCHV_CMD_REBOOT_ACPI && hv && hv->acpi_reset_ok) {
+        const ACPI_GAS *reg = &hv->acpi_reset_reg;
+        if (reg->AddressSpaceId == ACPI_GAS_SYSTEM_IO && reg->Address != 0) {
+            outb((uint16_t)reg->Address, hv->acpi_reset_val);
+        } else if (reg->AddressSpaceId == ACPI_GAS_SYSTEM_MEMORY && reg->Address != 0) {
+            volatile uint8_t *mmio = (volatile uint8_t *)(uintptr_t)reg->Address;
+            *mmio = hv->acpi_reset_val;
+            mfence();
+        }
+        uint64_t khz = hv->tsc_khz ? hv->tsc_khz : 2400000ULL;
+        uint64_t wait = khz * 100ULL;
+        uint64_t t0 = rdtsc();
+        while ((rdtsc() - t0) < wait) {
+            cpu_pause();
+        }
+        hw_reset_cf9(true);
     } else {
         hw_reset_cf9(cmd == OCHV_CMD_REBOOT_COLD);
     }
@@ -881,13 +914,26 @@ void hv_wdt_tick(HV_GLOBAL *hv) {
     if (!hv) return;
     bool expired = false;
     uint8_t mode = OCHV_CMD_REBOOT_ACPI;
+    uint64_t now = rdtsc();
+    uint64_t khz = hv->tsc_khz ? hv->tsc_khz : 2400000ULL;
     wdt_lock_acquire(hv);
     if (hv->wdt_armed) {
-        hv->wdt_remaining_ms -= (int32_t)hv->wdt_tick_ms;
-        if (hv->wdt_remaining_ms <= 0) {
+        if (hv->wdt_deadline_tsc != 0ULL) {
+            if (now >= hv->wdt_deadline_tsc) {
+                expired = true;
+            } else {
+                hv->wdt_remaining_ms = (int32_t)((hv->wdt_deadline_tsc - now) / khz);
+            }
+        } else {
+            hv->wdt_remaining_ms -= (int32_t)hv->wdt_tick_ms;
+            if (hv->wdt_remaining_ms <= 0) {
+                expired = true;
+            }
+        }
+        if (expired) {
             hv->wdt_armed = 0;
             hv->wdt_remaining_ms = 0;
-            expired = true;
+            hv->wdt_deadline_tsc = 0;
             mode = hv->wdt_reset_mode;
         }
     }
@@ -895,6 +941,17 @@ void hv_wdt_tick(HV_GLOBAL *hv) {
     if (expired) {
         hv_do_reset(hv, mode);
     }
+}
+
+static void hv_wdt_check(HV_VCPU *vcpu) {
+    if (!vcpu || !vcpu->hv) return;
+    if (vcpu->cpu_id == 0) {
+        hv_sync_bsp_wdt_intercepts(vcpu);
+    }
+    if (!vcpu->hv->wdt_armed) {
+        return;
+    }
+    hv_wdt_tick(vcpu->hv);
 }
 
 static void hv_handle_dbc_frame(HV_GLOBAL *hv, const uint8_t *rx, uint32_t len) {
@@ -1054,6 +1111,9 @@ static void snapshot_vcpu(HV_VCPU *vcpu, uint32_t reason) {
 
 static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) {
     HV_GLOBAL *hv = vcpu->hv;
+    if (hv->wdt_armed && hv->wdt_deadline_tsc != 0ULL && rdtsc() >= hv->wdt_deadline_tsc) {
+        hv_wdt_check(vcpu);
+    }
     if (reason != EXIT_REASON_INIT_SIGNAL &&
         reason != EXIT_REASON_SIPI_SIGNAL &&
         reason != EXIT_REASON_TRIPLE_FAULT) {
@@ -1104,7 +1164,7 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
             vcpu->preempt_exits++;
             vmcs_write(VMCS_GUEST_PREEMPTION_TIMER_VALUE, vcpu->preempt_reload);
             if (vcpu->dbc_owner) {
-                hv_wdt_tick(hv);
+                hv_wdt_check(vcpu);
                 hv_poll_dbc_once(hv);
                 if (hv->boot_diag_bar && !hv->fault_latched) {
                     uint32_t n = hv->cpu_count;
@@ -1221,23 +1281,28 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     if (raw_ms < 1000ULL) raw_ms = 1000ULL;
                     if (raw_ms > 600000ULL) raw_ms = 600000ULL;
                     uint32_t ms = (uint32_t)raw_ms;
+                    uint64_t khz = hv->tsc_khz ? hv->tsc_khz : 2400000ULL;
                     wdt_lock_acquire(hv);
                     hv->wdt_timeout_ms = ms;
                     hv->wdt_remaining_ms = (int32_t)ms;
+                    hv->wdt_deadline_tsc = rdtsc() + (uint64_t)ms * khz;
                     if (mode == OCHV_CMD_REBOOT_WARM || mode == OCHV_CMD_REBOOT_COLD ||
                         mode == OCHV_CMD_REBOOT_ACPI) {
                         hv->wdt_reset_mode = mode;
                     }
                     hv->wdt_armed = 1;
                     wdt_lock_release(hv);
+                    hv_sync_bsp_wdt_intercepts(vcpu);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
                 } else if (cmd == OCHV_HC_WDT_PET) {
                     int32_t rem = 0;
+                    uint64_t khz = hv->tsc_khz ? hv->tsc_khz : 2400000ULL;
                     wdt_lock_acquire(hv);
                     if (hv->wdt_armed) {
                         hv->wdt_remaining_ms = (int32_t)hv->wdt_timeout_ms;
+                        hv->wdt_deadline_tsc = rdtsc() + (uint64_t)hv->wdt_timeout_ms * khz;
                         hv->wdt_pet_count++;
                     }
                     rem = hv->wdt_remaining_ms;
@@ -1250,8 +1315,10 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     wdt_lock_acquire(hv);
                     hv->wdt_armed = 0;
                     hv->wdt_remaining_ms = 0;
+                    hv->wdt_deadline_tsc = 0;
                     hv->boot_diag_bar = 0;
                     wdt_lock_release(hv);
+                    hv_sync_bsp_wdt_intercepts(vcpu);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
@@ -1259,10 +1326,18 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     uint8_t armed, rmode;
                     int32_t rem;
                     uint32_t pets;
+                    uint64_t khz = hv->tsc_khz ? hv->tsc_khz : 2400000ULL;
+                    uint64_t now = rdtsc();
                     wdt_lock_acquire(hv);
                     armed = hv->wdt_armed;
                     rmode = hv->wdt_reset_mode;
-                    rem = hv->wdt_remaining_ms;
+                    if (armed && hv->wdt_deadline_tsc != 0ULL) {
+                        rem = (hv->wdt_deadline_tsc > now)
+                            ? (int32_t)((hv->wdt_deadline_tsc - now) / khz) : 0;
+                        hv->wdt_remaining_ms = rem;
+                    } else {
+                        rem = hv->wdt_remaining_ms;
+                    }
                     pets = hv->wdt_pet_count;
                     wdt_lock_release(hv);
                     regs->rax = (uint64_t)armed | ((uint64_t)rmode << 8);
@@ -1508,11 +1583,19 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
 
         case EXIT_REASON_HLT: {
             for (uint32_t k = 0; k < 256U; k++) cpu_pause();
+            if (vcpu->dbc_owner) {
+                hv_wdt_check(vcpu);
+                hv_poll_dbc_once(hv);
+            }
             return VMEXIT_RESUME;
         }
 
         case EXIT_REASON_MWAIT: {
             for (uint32_t k = 0; k < 128U; k++) cpu_pause();
+            if (vcpu->dbc_owner) {
+                hv_wdt_check(vcpu);
+                hv_poll_dbc_once(hv);
+            }
             advance_guest_rip();
             return VMEXIT_RESUME;
         }
