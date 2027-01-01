@@ -144,7 +144,6 @@ typedef struct _HV_VCPU {
     uint32_t        ept_vio_streak;
     uint64_t        last_ept_vio_gpa;
     uint64_t        local_ept_gen;
-    uint64_t        proc_ctls_msr;
 
     HV_NESTED_STATE nested;
     DEVIRT_STATE    devirt;

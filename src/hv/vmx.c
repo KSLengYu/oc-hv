@@ -381,12 +381,20 @@ int hv_init_global(HV_GLOBAL *hv, void *pool_va, uint64_t pool_pa, uint32_t pool
     if (hv_build_ept01(hv) != 0) return -3;
 
     /* Allocate per-CPU VMXON, VMCS01, VMCS02 (for M3), and 16KB Host stack. */
+    uint32_t rate_shift = (uint32_t)(hv->bsp_vmx_misc & 0x1FU);
+    uint32_t reload_50ms = HV_PREEMPT_TICKS_DEFAULT;
+    if (hv->tsc_khz >= 500000ULL && rate_shift <= 30U) {
+        uint64_t ticks = (hv->tsc_khz * (uint64_t)HV_PREEMPT_TICK_MS) >> rate_shift;
+        if (ticks >= 10000ULL && ticks <= 0x7FFFFFFFULL) {
+            reload_50ms = (uint32_t)ticks;
+        }
+    }
     for (uint32_t i = 0; i < HV_MAX_CPUS; i++) {
         HV_VCPU *v = &hv->vcpus[i];
         v->self = v;
         v->hv = hv;
         v->cpu_id = i;
-        v->preempt_reload = HV_PREEMPT_TICKS_DEFAULT;
+        v->preempt_reload = reload_50ms;
         v->vmxon_va = (uint8_t *)hv_alloc_pages(hv, 1, &v->vmxon_pa);
         v->vmcs01_va = (uint8_t *)hv_alloc_pages(hv, 1, &v->vmcs01_pa);
         v->vmcs02_va = (uint8_t *)hv_alloc_pages(hv, 1, &v->vmcs02_pa);
@@ -619,15 +627,13 @@ int hv_prepare_vmcs(HV_VCPU *vcpu, uint64_t guest_rsp, uint64_t guest_rip) {
     }
     vcpu->virtual_nmis_enabled = ((pin_ctl & (PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS)) ==
                                   (PIN_BASED_NMI_EXITING | PIN_BASED_VIRTUAL_NMIS)) ? 1U : 0U;
-    uint64_t proc_ctls_msr = rdmsr(use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS);
-    vcpu->proc_ctls_msr = proc_ctls_msr;
     uint32_t proc_desired = CPU_BASED_USE_MSR_BITMAPS | CPU_BASED_ACTIVATE_SECONDARY;
     if (hv->keep_ap_awake_pre_sipi && vcpu->cpu_id > 0) {
         proc_desired |= CPU_BASED_MWAIT_EXITING | CPU_BASED_HLT_EXITING;
-    } else if (vcpu->cpu_id == 0 && hv->wdt_armed) {
-        proc_desired |= CPU_BASED_MWAIT_EXITING | CPU_BASED_HLT_EXITING;
     }
-    uint32_t proc_ctl = adjust_vmx_ctl(proc_desired, proc_ctls_msr);
+    uint32_t proc_ctl = adjust_vmx_ctl(
+        proc_desired,
+        rdmsr(use_true ? MSR_IA32_VMX_TRUE_PROCBASED_CTLS : MSR_IA32_VMX_PROCBASED_CTLS));
     uint32_t proc2_ctl = adjust_vmx_ctl(
         SECONDARY_ENABLE_EPT | SECONDARY_ENABLE_RDTSCP | SECONDARY_ENABLE_VPID |
         SECONDARY_UNRESTRICTED_GUEST | SECONDARY_ENABLE_INVPCID | SECONDARY_ENABLE_XSAVES |
@@ -874,20 +880,6 @@ static void dbc_send_rsp(HV_GLOBAL *hv, uint8_t rsp_cmd, uint16_t seq,
     xhci_dbc_send(&hv->dbc, tx, (uint32_t)sizeof(hdr) + plen);
 }
 
-static void hv_sync_bsp_wdt_intercepts(HV_VCPU *vcpu) {
-    if (!vcpu || !vcpu->hv || vcpu->cpu_id != 0 || vcpu->proc_ctls_msr == 0ULL) {
-        return;
-    }
-    uint32_t cur = (uint32_t)vmcs_read(VMCS_CPU_BASED_VM_EXEC_CONTROL);
-    uint32_t desired = vcpu->hv->wdt_armed
-        ? (cur | CPU_BASED_HLT_EXITING | CPU_BASED_MWAIT_EXITING)
-        : (cur & ~(CPU_BASED_HLT_EXITING | CPU_BASED_MWAIT_EXITING));
-    uint32_t adj = adjust_vmx_ctl(desired, vcpu->proc_ctls_msr);
-    if (adj != cur) {
-        vmcs_write(VMCS_CPU_BASED_VM_EXEC_CONTROL, adj);
-    }
-}
-
 void hv_do_reset(const HV_GLOBAL *hv, uint8_t cmd) {
     if (cmd == OCHV_CMD_REBOOT_ACPI && hv && hv->acpi_reset_ok) {
         const ACPI_GAS *reg = &hv->acpi_reset_reg;
@@ -944,11 +936,7 @@ void hv_wdt_tick(HV_GLOBAL *hv) {
 }
 
 static void hv_wdt_check(HV_VCPU *vcpu) {
-    if (!vcpu || !vcpu->hv) return;
-    if (vcpu->cpu_id == 0) {
-        hv_sync_bsp_wdt_intercepts(vcpu);
-    }
-    if (!vcpu->hv->wdt_armed) {
+    if (!vcpu || !vcpu->hv || !vcpu->hv->wdt_armed) {
         return;
     }
     hv_wdt_tick(vcpu->hv);
@@ -1292,7 +1280,6 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     }
                     hv->wdt_armed = 1;
                     wdt_lock_release(hv);
-                    hv_sync_bsp_wdt_intercepts(vcpu);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
@@ -1318,7 +1305,6 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
                     hv->wdt_deadline_tsc = 0;
                     hv->boot_diag_bar = 0;
                     wdt_lock_release(hv);
-                    hv_sync_bsp_wdt_intercepts(vcpu);
                     regs->rax = 0;
                     advance_guest_rip();
                     return VMEXIT_RESUME;
@@ -1583,19 +1569,11 @@ static int hv_vmexit_dispatch(HV_VCPU *vcpu, GUEST_REGS *regs, uint32_t reason) 
 
         case EXIT_REASON_HLT: {
             for (uint32_t k = 0; k < 256U; k++) cpu_pause();
-            if (vcpu->dbc_owner) {
-                hv_wdt_check(vcpu);
-                hv_poll_dbc_once(hv);
-            }
             return VMEXIT_RESUME;
         }
 
         case EXIT_REASON_MWAIT: {
             for (uint32_t k = 0; k < 128U; k++) cpu_pause();
-            if (vcpu->dbc_owner) {
-                hv_wdt_check(vcpu);
-                hv_poll_dbc_once(hv);
-            }
             advance_guest_rip();
             return VMEXIT_RESUME;
         }
